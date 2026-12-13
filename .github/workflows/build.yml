@@ -125,17 +125,15 @@ jobs:
         run: |
           flutter create --platforms=windows .
           flutter pub get
-          python - <<'PY'
-          import re
-          from pathlib import Path
-
-          main_cpp = Path("windows/runner/main.cpp")
-          contents = main_cpp.read_text()
-          updated, replacements = re.subn(r'window\.Create\(L"[^"]*"', 'window.Create(L"Executer Pro"', contents)
-          if replacements != 1:
-              raise SystemExit(f"Expected one Windows window title in {main_cpp}, found {replacements}")
-          main_cpp.write_text(updated)
-          PY
+          $mainCpp = "windows/runner/main.cpp"
+          $contents = Get-Content -Raw $mainCpp
+          $titlePattern = 'window\.Create\(L"[^"]*"'
+          $titleMatches = [regex]::Matches($contents, $titlePattern)
+          if ($titleMatches.Count -ne 1) {
+            throw "Expected one Windows window title in $mainCpp, found $($titleMatches.Count)"
+          }
+          $updated = [regex]::Replace($contents, $titlePattern, 'window.Create(L"Executer Pro"')
+          [System.IO.File]::WriteAllText($mainCpp, $updated)
           cmake -S ../engine_cpp -B ../build_win -DCMAKE_BUILD_TYPE=Release
           cmake --build ../build_win --config Release
           flutter build windows --release
