@@ -174,7 +174,8 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Future<void> _syncVideoPlayerToPlayhead() async {
     if (!Platform.isAndroid) return;
-    final arolls = _proj.clips.where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead <= c.end).toList();
+    final arolls = _proj.clips.where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead < c.end).toList()
+      ..sort((a, b) => a.start.compareTo(b.start));
     final active = arolls.isNotEmpty
         ? arolls.first
         : _proj.clips.where((c) => c.trackType == 'aroll').firstOrNull;
@@ -208,7 +209,7 @@ class _EditorScreenState extends State<EditorScreen> {
   Future<void> _seekVideoPlayer(double t) async {
     final ctrl = _vp;
     if (ctrl == null || !ctrl.value.isInitialized) return;
-    final active = _proj.clips.where((c) => c.trackType == 'aroll' && t >= c.start && t <= c.end).firstOrNull;
+    final active = _proj.clips.where((c) => c.trackType == 'aroll' && t >= c.start && t < c.end).firstOrNull;
     final localSec = active != null ? (active.inPoint + (t - active.start)) : t;
     final ms = (localSec * 1000)
         .round()
@@ -229,7 +230,7 @@ class _EditorScreenState extends State<EditorScreen> {
             c.trackType == 'aroll' &&
             c.mediaUri == _vpMediaPath &&
             _playhead >= c.start &&
-            _playhead <= c.end)
+            _playhead < c.end)
         .firstOrNull;
     if (active == null) return;
 
@@ -271,7 +272,7 @@ class _EditorScreenState extends State<EditorScreen> {
       var controllerSynced = false;
       if (Platform.isAndroid && ctrl != null && ctrl.value.isInitialized) {
         final active = _proj.clips
-            .where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead <= c.end)
+            .where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead < c.end)
             .firstOrNull;
         if (active != null) {
           await _seekVideoPlayer(_playhead);
@@ -366,11 +367,11 @@ class _EditorScreenState extends State<EditorScreen> {
     };
   }
 
-  List<double> _previewColorMatrix(TimelineClip? adj) {
-    final lut = (adj?.lutPath ?? '').toLowerCase();
-    final brightness = (adj?.brightness ?? 0.0).clamp(-1.0, 1.0).toDouble();
-    var contrast = (adj?.contrast ?? 1.0).clamp(0.0, 3.0).toDouble();
-    var saturation = (adj?.saturation ?? 1.0).clamp(0.0, 3.0).toDouble();
+  List<double> _previewColorMatrix(TimelineClip? clip, {double effectOpacity = 1.0}) {
+    final lut = (clip?.lutPath ?? '').toLowerCase();
+    final brightness = (clip?.brightness ?? 0.0).clamp(-1.0, 1.0).toDouble();
+    var contrast = (clip?.contrast ?? 1.0).clamp(0.0, 3.0).toDouble();
+    var saturation = (clip?.saturation ?? 1.0).clamp(0.0, 3.0).toDouble();
     var redBias = brightness * 255.0;
     var greenBias = brightness * 255.0;
     var blueBias = brightness * 255.0;
@@ -393,12 +394,117 @@ class _EditorScreenState extends State<EditorScreen> {
     final sg = (1.0 - saturation) * 0.715;
     final sb = (1.0 - saturation) * 0.072;
     final offset = 128.0 * (1.0 - contrast);
-    return [
+    final matrix = [
       (sr + saturation) * contrast, sg * contrast, sb * contrast, 0.0, redBias + offset,
       sr * contrast, (sg + saturation) * contrast, sb * contrast, 0.0, greenBias + offset,
       sr * contrast, sg * contrast, (sb + saturation) * contrast, 0.0, blueBias + offset,
       0.0, 0.0, 0.0, 1.0, 0.0,
     ];
+    final strength = effectOpacity.clamp(0.0, 1.0).toDouble();
+    if (strength == 1.0) return matrix;
+    for (var row = 0; row < 3; row++) {
+      final start = row * 5;
+      for (var column = 0; column < 4; column++) {
+        final identity = column == row ? 1.0 : 0.0;
+        matrix[start + column] = identity + (matrix[start + column] - identity) * strength;
+      }
+      matrix[start + 4] *= strength;
+    }
+    return matrix;
+  }
+
+  Widget _filterPreviewVideo(
+    Widget child,
+    TimelineClip clip,
+  ) {
+    return ColorFiltered(
+      colorFilter: ColorFilter.matrix(_previewColorMatrix(clip)),
+      child: child,
+    );
+  }
+
+  Widget _buildBrollPreview(
+    TimelineClip clip,
+    Size canvasSize,
+  ) {
+    var left = 0.0;
+    var top = 0.0;
+    var right = 1.0;
+    var bottom = 1.0;
+    switch (clip.layout) {
+      case 'pip':
+      case 'pip-circle':
+        left = 0.52;
+        top = 0.08;
+        right = 0.96;
+        bottom = 0.45;
+        break;
+      case 'split-left':
+        right = 0.5;
+        break;
+      case 'split-right':
+        left = 0.5;
+        break;
+      case 'split-top':
+        bottom = 0.5;
+        break;
+      case 'split-bottom':
+        top = 0.5;
+        break;
+    }
+
+    final thumbnails = _thumbCache[clip.mediaUri] ?? const <String>[];
+    final progress = ((_playhead - clip.start) / (clip.end - clip.start))
+        .clamp(0.0, 1.0)
+        .toDouble();
+    final thumbnailIndex = thumbnails.isEmpty
+        ? 0
+        : ((progress * (thumbnails.length - 1)).round())
+            .clamp(0, thumbnails.length - 1)
+            .toInt();
+    final thumbnail = thumbnails.isEmpty ? null : thumbnails[thumbnailIndex];
+    Widget frame = thumbnail == null
+        ? ColoredBox(
+            color: const Color(0xFF20232D),
+            child: Center(
+              child: Text(
+                clip.label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white54, fontSize: 11),
+              ),
+            ),
+          )
+        : Image.file(
+            File(thumbnail),
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0xFF20232D)),
+          );
+    if (clip.layout == 'pip-circle') frame = ClipOval(child: frame);
+    frame = _filterPreviewVideo(frame, clip);
+    final animation = _previewAnimationValues(clip);
+    return Positioned(
+      left: canvasSize.width * left,
+      top: canvasSize.height * top,
+      width: canvasSize.width * (right - left),
+      height: canvasSize.height * (bottom - top),
+      child: ClipRect(
+        child: Transform.translate(
+          offset: Offset(
+            canvasSize.width * animation['dx']!,
+            canvasSize.height * animation['dy']!,
+          ),
+          child: Transform.rotate(
+            angle: animation['rotation']!,
+            child: Transform.scale(
+              scale: animation['scale']!,
+              child: Opacity(opacity: animation['opacity']!, child: frame),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   void _setTimelineZoom(double value) {
@@ -1090,10 +1196,13 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
 
   // ==================== REAL FULL-BLEED VIDEO PREVIEW ====================
   Widget _buildPreviewCanvas() {
-    final activeClips = _proj.clips.where((c) => _playhead >= c.start && _playhead <= c.end).toList();
-    final aroll = activeClips.where((c) => c.trackType == 'aroll').toList();
-    final adj = activeClips.where((c) => c.trackType == 'adj').toList();
-    final texts = activeClips.where((c) => c.trackType == 'text').toList();
+    final activeClips = _proj.clips.where((c) => _playhead >= c.start && _playhead < c.end).toList();
+    List<TimelineClip> clipsFor(String type) => activeClips.where((c) => c.trackType == type).toList()
+      ..sort((a, b) => a.start.compareTo(b.start));
+    final aroll = clipsFor('aroll');
+    final adj = clipsFor('adj');
+    final broll = clipsFor('broll');
+    final texts = clipsFor('text');
     final ctrl = _vp;
     final videoClip = aroll.firstOrNull;
     final animation = videoClip == null
@@ -1107,85 +1216,204 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
         child: AspectRatio(
           aspectRatio: _aspectValue(_proj.aspectRatio),
           child: Container(
-            color: const Color(0xFF10131C),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (ctrl != null && ctrl.value.isInitialized)
-                  FractionalTranslation(
-                    translation: Offset(animation['dx']!, animation['dy']!),
-                    child: Transform.rotate(
-                      angle: animation['rotation']!,
-                      child: Transform.scale(
-                        scale: animation['scale']!,
-                        child: Opacity(
-                          opacity: animation['opacity']!,
-                          child: ColorFiltered(
-                            colorFilter: ColorFilter.matrix(_previewColorMatrix(adj.firstOrNull)),
-                            child: FittedBox(
-                              fit: BoxFit.cover,
-                              clipBehavior: Clip.hardEdge,
-                              child: SizedBox(
-                                width: ctrl.value.size.width,
-                                height: ctrl.value.size.height,
-                                child: VideoPlayer(ctrl),
+            color: Colors.black,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
+                final videoLayers = <Widget>[
+                  const Positioned.fill(child: ColoredBox(color: Colors.black)),
+                ];
+                if (ctrl != null && ctrl.value.isInitialized && videoClip != null) {
+                  videoLayers.add(
+                    FractionalTranslation(
+                      translation: Offset(animation['dx']!, animation['dy']!),
+                      child: Transform.rotate(
+                        angle: animation['rotation']!,
+                        child: Transform.scale(
+                          scale: animation['scale']!,
+                          child: Opacity(
+                            opacity: animation['opacity']!,
+                            child: _filterPreviewVideo(
+                              FittedBox(
+                                fit: BoxFit.cover,
+                                clipBehavior: Clip.hardEdge,
+                                child: SizedBox(
+                                  width: ctrl.value.size.width,
+                                  height: ctrl.value.size.height,
+                                  child: VideoPlayer(ctrl),
+                                ),
                               ),
+                              videoClip,
                             ),
                           ),
                         ),
                       ),
                     ),
-                  )
-                else
-                  Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          aroll.isEmpty ? Icons.add_to_photos_outlined : Icons.movie_outlined,
-                          size: 36,
-                          color: Colors.white30,
+                  );
+                } else if (aroll.isNotEmpty) {
+                  videoLayers.add(
+                    Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.movie_outlined, size: 36, color: Colors.white30),
+                          const SizedBox(height: 6),
+                          Text(
+                            aroll.first.label,
+                            style: const TextStyle(fontSize: 12, color: Colors.white54),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                } else if (broll.isEmpty) {
+                  videoLayers.add(
+                    const Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.add_to_photos_outlined, size: 36, color: Colors.white30),
+                          SizedBox(height: 6),
+                          Text(
+                            'Tap + on timeline to add video',
+                            style: TextStyle(fontSize: 12, color: Colors.white54),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+                videoLayers.addAll(broll.map((clip) => _buildBrollPreview(clip, canvasSize)));
+                Widget videoComposition = Stack(
+                  fit: StackFit.expand,
+                  children: videoLayers,
+                );
+                for (final adjustment in adj) {
+                  videoComposition = ColorFiltered(
+                    colorFilter: ColorFilter.matrix(
+                      _previewColorMatrix(adjustment, effectOpacity: adjustment.opacity),
+                    ),
+                    child: videoComposition,
+                  );
+                }
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned.fill(child: videoComposition),
+                    ...texts.map((clip) {
+                      final text = clip.textContent.isEmpty ? clip.label : clip.textContent;
+                      final fontSize = canvasSize.height * 0.055;
+                      final styleIndex =
+                          ((int.tryParse(clip.textStyleId.split('_').last) ?? 1) - 1).clamp(0, 104).toInt();
+                      final styleSlot = styleIndex % 25;
+                      final styleCategory = styleSlot ~/ 5;
+                      const colors = <Color>[
+                        Color(0xFFFFFFFF),
+                        Color(0xFFFFD54F),
+                        Color(0xFF00E5FF),
+                        Color(0xFFFF4081),
+                        Color(0xFF69F0AE),
+                        Color(0xFFFF6E40),
+                        Color(0xFFB388FF),
+                        Color(0xFFFF5252),
+                        Color(0xFF40C4FF),
+                        Color(0xFFEEFF41),
+                      ];
+                      final styleColor = colors[(styleSlot + styleIndex ~/ 25) % colors.length];
+                      final color = styleCategory == 4 ? Colors.white : styleColor;
+                      final fontIndex = int.tryParse(clip.fontId.split('_').last) ?? 1;
+                      final fontFamily = switch (fontIndex) {
+                        >= 36 && <= 51 => 'serif',
+                        >= 68 && <= 83 => 'casual',
+                        >= 84 && <= 103 => 'monospace',
+                        _ => 'sans-serif',
+                      };
+                      final uppercase = styleCategory == 0 || styleCategory == 4;
+                      final bold = (fontIndex >= 19 && fontIndex <= 35) ||
+                          styleCategory == 0 ||
+                          styleCategory == 4;
+                      final backgroundColor = styleCategory == 2
+                          ? const Color(0x88000000)
+                          : styleCategory == 4
+                              ? styleColor.withValues(alpha: 0.85)
+                              : Colors.black.withValues(alpha: 0.65);
+                      final animation = _previewAnimationValues(clip);
+                      final displayText = uppercase ? text.toUpperCase() : text;
+                      final textStyle = TextStyle(
+                        color: color,
+                        fontFamily: fontFamily,
+                        fontWeight: bold ? FontWeight.w700 : FontWeight.normal,
+                        fontSize: fontSize,
+                        letterSpacing: fontSize * (styleCategory == 3 ? 0.06 : 0.016),
+                        shadows: styleCategory == 1
+                            ? [
+                                Shadow(
+                                  color: styleColor,
+                                  blurRadius: fontSize * 0.22,
+                                ),
+                              ]
+                            : null,
+                      );
+                      Widget caption = Text(displayText, textAlign: TextAlign.center, style: textStyle);
+                      if (styleCategory == 0 || styleCategory == 2) {
+                        caption = Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Text(
+                              displayText,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                foreground: Paint()
+                                  ..color = Colors.black
+                                  ..style = PaintingStyle.stroke
+                                  ..strokeWidth = fontSize * 0.12,
+                                fontFamily: fontFamily,
+                                fontWeight: bold ? FontWeight.w700 : FontWeight.normal,
+                                fontSize: fontSize,
+                                letterSpacing: fontSize * (styleCategory == 3 ? 0.06 : 0.016),
+                              ),
+                            ),
+                            Text(displayText, textAlign: TextAlign.center, style: textStyle),
+                          ],
+                        );
+                      }
+                      final textWidget = Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: fontSize * (10 / 14),
+                          vertical: fontSize * (4 / 14),
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          aroll.isEmpty ? 'Tap + on timeline to add video' : aroll.first.label,
-                          style: const TextStyle(fontSize: 12, color: Colors.white54),
+                        decoration: BoxDecoration(
+                          color: backgroundColor,
+                          borderRadius: BorderRadius.circular(fontSize * (6 / 14)),
                         ),
-                      ],
-                    ),
-                  ),
-                if (adj.isNotEmpty)
-                  Positioned(
-                    top: 6,
-                    left: 6,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFD97706).withOpacity(0.85),
-                        borderRadius: BorderRadius.circular(5),
-                      ),
-                      child: Text(
-                        'ADJ: ${adj.first.lutPath.isNotEmpty ? adj.first.lutPath.split('/').last : adj.first.inAnimation}',
-                        style: const TextStyle(fontSize: 9, color: Colors.white, fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ),
-                if (texts.isNotEmpty)
-                  Align(
-                    alignment: const Alignment(0, 0.78),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.65),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(
-                        texts.first.textContent.isEmpty ? texts.first.label : texts.first.textContent,
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14),
-                      ),
-                    ),
-                  ),
-              ],
+                        child: caption,
+                      );
+                      return Align(
+                        alignment: Alignment(
+                          clip.posX * 2,
+                          (0.78 + clip.posY) * 2 - 1,
+                        ),
+                        child: Transform.translate(
+                          offset: Offset(
+                            canvasSize.width * animation['dx']!,
+                            canvasSize.height * animation['dy']!,
+                          ),
+                          child: Transform.rotate(
+                            angle: animation['rotation']!,
+                            child: Transform.scale(
+                              scale: animation['scale']!,
+                              child: Opacity(
+                                opacity: animation['opacity']!,
+                                child: textWidget,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                );
+              },
             ),
           ),
         ),

@@ -72,6 +72,13 @@ internal class VideoExporter(
     )
     private data class VolumeKeyframe(val time: Double, val value: Double, val easing: String)
     private data class VideoMuxState(var track: Int = -1, var started: Boolean = false)
+    private data class AnimationTransform(
+        val scale: Double,
+        val opacity: Double,
+        val dx: Double,
+        val dy: Double,
+        val rotation: Double,
+    )
 
     fun export(config: Map<String, Any?>): String {
         val width = (config["width"] as? Number)?.toInt() ?: 1920
@@ -311,12 +318,11 @@ internal class VideoExporter(
     private fun drawTexts(canvas: Canvas, clips: List<Clip>, time: Double, width: Int, height: Int) {
         for (clip in clips) {
             if (clip.type != "text" || time < clip.start || time >= clip.end) continue
-            val text = clip.string("textContent")
+            val text = clip.string("textContent", clip.string("label"))
             if (text.isBlank()) continue
-            val elapsed = time - clip.start
-            val progress = if (clip.string("inAnimation").isNotBlank()) {
-                (elapsed / clip.number("animDuration", 0.5).coerceAtLeast(0.01)).coerceIn(0.0, 1.0)
-            } else 1.0
+            val animation = animationTransform(clip, time)
+            val opacity = (clip.number("opacity", 1.0).coerceIn(0.0, 1.0) * animation.opacity)
+                .coerceIn(0.0, 1.0)
             val id = clip.string("textStyleId")
             val styleIndex = ((id.substringAfterLast('_').toIntOrNull() ?: 1) - 1).coerceIn(0, 104)
             val styleRound = styleIndex / 25
@@ -341,37 +347,55 @@ internal class VideoExporter(
             val bold = fontIndex in 19..35 || styleCategory == 0 || styleCategory == 4
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textAlign = Paint.Align.CENTER
-                textSize = (height * 0.055f).coerceAtLeast(20f)
+                textSize = height * 0.055f
                 typeface = android.graphics.Typeface.create(
                     fontFamily,
                     if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL,
                 )
-                alpha = (progress * clip.number("opacity", 1.0) * 255).toInt().coerceIn(0, 255)
+                alpha = (opacity * 255).toInt().coerceIn(0, 255)
                 letterSpacing = if (styleCategory == 3) 0.06f else 0.016f
             }
             val lines = display.split('\n')
             val lineHeight = paint.textSize * 1.2f
-            var y = height * (0.5f + clip.number("posY", 0.0).toFloat()) - (lines.size - 1) * lineHeight / 2
             val x = width * (0.5f + clip.number("posX", 0.0).toFloat())
+            val centerY = height * (0.78f + clip.number("posY", 0.0).toFloat())
+            val totalHeight = lines.size * lineHeight
+            var y = centerY - totalHeight / 2 - paint.ascent()
+            val paddingX = paint.textSize * (10f / 14f)
+            val paddingY = paint.textSize * (4f / 14f)
             val background = when (styleCategory) {
                 2 -> 0x88000000.toInt()
                 4 -> (styleColor and 0x00ffffff) or 0xd9000000.toInt()
-                else -> Color.TRANSPARENT
+                else -> Color.argb((0.65f * 255).toInt(), 0, 0, 0)
             }
-            if (background != Color.TRANSPARENT) {
-                val maxWidth = lines.maxOf { paint.measureText(it) } + paint.textSize * 0.6f
-                val top = y - paint.textSize * 0.9f
-                val bottom = y + (lines.size - 1) * lineHeight + paint.textSize * 0.35f
-                val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-                backgroundPaint.setColor(background)
-                backgroundPaint.setAlpha(paint.alpha)
-                canvas.drawRoundRect(
-                    RectF(x - maxWidth / 2, top, x + maxWidth / 2, bottom),
-                    paint.textSize * 0.18f,
-                    paint.textSize * 0.18f,
-                    backgroundPaint,
-                )
+            val maxWidth = lines.maxOf { paint.measureText(it) } + paddingX * 2
+            val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = background
+                alpha = (Color.alpha(background) * opacity).toInt().coerceIn(0, 255)
             }
+            val transformScale = (clip.number("scale", 1.0) * animation.scale).coerceIn(0.05, 5.0).toFloat()
+            canvas.save()
+            canvas.translate(
+                (animation.dx * width).toFloat(),
+                (animation.dy * height).toFloat(),
+            )
+            canvas.rotate(
+                (clip.number("rotation", 0.0) + animation.rotation).toFloat() * (180f / Math.PI.toFloat()),
+                x,
+                centerY,
+            )
+            canvas.scale(transformScale, transformScale, x, centerY)
+            canvas.drawRoundRect(
+                RectF(
+                    x - maxWidth / 2,
+                    centerY - totalHeight / 2 - paddingY,
+                    x + maxWidth / 2,
+                    centerY + totalHeight / 2 + paddingY,
+                ),
+                paint.textSize * (6f / 14f),
+                paint.textSize * (6f / 14f),
+                backgroundPaint,
+            )
             for (line in lines) {
                 if (styleCategory == 1) {
                     paint.setShadowLayer(paint.textSize * 0.22f, 0f, 0f, styleColor)
@@ -390,6 +414,7 @@ internal class VideoExporter(
                 canvas.drawText(line, x, y, paint)
                 y += lineHeight
             }
+            canvas.restore()
         }
     }
 
@@ -492,6 +517,90 @@ internal class VideoExporter(
         }
     }
 
+    private fun readVideoRotation(source: String): Int {
+        val retriever = MediaMetadataRetriever()
+        try {
+            val uri = Uri.parse(source)
+            when (uri.scheme) {
+                "content" -> retriever.setDataSource(context, uri)
+                "file" -> retriever.setDataSource(uri.path ?: source)
+                else -> retriever.setDataSource(source)
+            }
+            return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+        } finally {
+            retriever.release()
+        }
+    }
+
+    private fun normalizeVideoRotation(degrees: Int): Int {
+        val normalized = ((degrees % 360) + 360) % 360
+        return normalized.takeIf { it == 90 || it == 180 || it == 270 } ?: 0
+    }
+
+    private fun animationTransform(clip: Clip, time: Double): AnimationTransform {
+        val elapsed = (time - clip.start).coerceIn(0.0, clip.duration)
+        val duration = clip.number("animDuration", 0.5).coerceAtLeast(0.01)
+        var scale = 1.0
+        var opacity = 1.0
+        var dx = 0.0
+        var dy = 0.0
+        var rotation = 0.0
+
+        fun apply(name: String, progress: Double) {
+            val p = progress.coerceIn(0.0, 1.0)
+            val key = name.lowercase()
+            if (key.contains("fade") || key.contains("appear") || key.contains("vanish") || key.contains("flash")) {
+                opacity *= p
+            }
+            if (key.contains("zoom") || key.contains("pop") || key.contains("scale") ||
+                key.contains("bounce") || key.contains("snap")
+            ) {
+                scale *= 0.72 + 0.28 * p
+            }
+            if (key.contains("left")) dx -= (1.0 - p) * 0.22
+            if (key.contains("right")) dx += (1.0 - p) * 0.22
+            if (key.contains("up")) dy -= (1.0 - p) * 0.22
+            if (key.contains("down")) dy += (1.0 - p) * 0.22
+            if (key.contains("spin") || key.contains("rotate") || key.contains("tilt") || key.contains("flip")) {
+                rotation += (1.0 - p) * 0.15
+            }
+        }
+
+        val inAnimation = clip.string("inAnimation")
+        if (inAnimation.isNotEmpty() && elapsed < duration) {
+            val t = (elapsed / duration).coerceIn(0.0, 1.0)
+            apply(inAnimation, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+        }
+        val remaining = clip.end - time
+        val outAnimation = clip.string("outAnimation")
+        if (outAnimation.isNotEmpty() && remaining < duration) {
+            val t = (remaining / duration).coerceIn(0.0, 1.0)
+            apply(outAnimation, t * t * t)
+        }
+        val combo = clip.string("comboAnimation").lowercase()
+        if (combo.isNotEmpty()) {
+            val wave = (sin(elapsed / duration * Math.PI * 2.0) + 1.0) / 2.0
+            if (combo.contains("fade") || combo.contains("flash") ||
+                combo.contains("glitch") || combo.contains("pulse")
+            ) {
+                opacity *= 0.82 + wave * 0.18
+            }
+            if (combo.contains("zoom") || combo.contains("pop") || combo.contains("scale") ||
+                combo.contains("bounce") || combo.contains("pulse")
+            ) {
+                scale *= 0.97 + wave * 0.06
+            }
+            if (combo.contains("shake") || combo.contains("wobble") || combo.contains("earthquake")) {
+                dx += sin(elapsed * 24.0) * 0.008
+            }
+            if (combo.contains("spin") || combo.contains("rotate") || combo.contains("tilt")) {
+                rotation += sin(elapsed * 4.0) * 0.04
+            }
+        }
+        return AnimationTransform(scale, opacity, dx, dy, rotation)
+    }
+
     private inner class GpuVideoDecoder(
         private val clip: Clip,
         val textureId: Int,
@@ -510,6 +619,8 @@ internal class VideoExporter(
         private var decodedFrameCount = 0L
         private val eglThread = Thread.currentThread()
         var usingBitmapFallback = false
+            private set
+        var rotationDegrees: Int = 0
             private set
         private var inputDone = false
         private var outputDone = false
@@ -558,6 +669,13 @@ internal class VideoExporter(
                 extractor.seekTo(sourceStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 videoWidth = format.getInteger(MediaFormat.KEY_WIDTH)
                 videoHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
+                rotationDegrees = normalizeVideoRotation(
+                    if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+                        format.getInteger(MediaFormat.KEY_ROTATION)
+                    } else {
+                        readVideoRotation(clip.path)
+                    },
+                )
                 texture = SurfaceTexture(textureId).apply {
                     setDefaultBufferSize(videoWidth, videoHeight)
                     setOnFrameAvailableListener({
@@ -792,6 +910,7 @@ internal class VideoExporter(
             bitmapFrame = frame
             videoWidth = frame.width
             videoHeight = frame.height
+            rotationDegrees = 0
             Matrix.setIdentityM(textureMatrix, 0)
             currentTimeUs = targetTimeUs
             return true
@@ -1323,24 +1442,11 @@ internal class VideoExporter(
             val transDuration = clip.number("transitionDuration", 0.5).coerceIn(0.0, clip.duration)
             val inProgress = if (transition == "cut" || transDuration <= 0.0) 1.0
                 else ((time - clip.start) / transDuration).coerceIn(0.0, 1.0)
-            val elapsed = time - clip.start
-            val animDuration = clip.number("animDuration", 0.5).coerceAtLeast(0.01)
             var alpha = clip.number("opacity", 1.0).coerceIn(0.0, 1.0)
             var scale = clip.number("scale", 1.0).coerceIn(0.05, 5.0)
             var dx = clip.number("posX", 0.0).toFloat() * width
             var dy = clip.number("posY", 0.0).toFloat() * height
             var rotation = clip.number("rotation", 0.0).toFloat()
-            fun applyAnimation(name: String, progress: Double) {
-                val p = progress.coerceIn(0.0, 1.0)
-                val n = name.lowercase()
-                if (n.contains("fade") || n.contains("appear") || n.contains("vanish")) alpha *= p
-                if (n.contains("zoom") || n.contains("pop") || n.contains("scale") || n.contains("bounce")) scale *= 0.72 + 0.28 * p
-                if (n.contains("left")) dx -= ((1.0 - p) * width * 0.22).toFloat()
-                if (n.contains("right")) dx += ((1.0 - p) * width * 0.22).toFloat()
-                if (n.contains("up")) dy -= ((1.0 - p) * height * 0.22).toFloat()
-                if (n.contains("down")) dy += ((1.0 - p) * height * 0.22).toFloat()
-                if (n.contains("spin") || n.contains("rotate") || n.contains("tilt")) rotation += ((1.0 - p) * 0.15).toFloat()
-            }
             val fading = transition.contains("fade") || transition.contains("dissolve") ||
                 transition.contains("flash") || transition.contains("dip")
             val sliding = transition.contains("slide") || transition.contains("pan") ||
@@ -1361,20 +1467,16 @@ internal class VideoExporter(
             }
             if (transition.contains("zoom")) scale *= 0.65 + 0.35 * inProgress
             if (transition.contains("spin")) rotation += ((1.0 - inProgress) * Math.PI / 2).toFloat()
-            val inName = clip.string("inAnimation")
-            if (inName.isNotEmpty() && elapsed < animDuration) applyAnimation(inName, elapsed / animDuration)
-            val outName = clip.string("outAnimation")
-            val remaining = clip.end - time
-            if (outName.isNotEmpty() && remaining < animDuration) applyAnimation(outName, remaining / animDuration)
-            val combo = clip.string("comboAnimation").lowercase()
-            if (combo.isNotEmpty()) {
-                val wave = (sin(elapsed / animDuration * Math.PI * 2) + 1.0) / 2.0
-                if (combo.contains("fade") || combo.contains("pulse")) alpha *= 0.82 + wave * 0.18
-                if (combo.contains("zoom") || combo.contains("pulse") || combo.contains("bounce")) scale *= 0.97 + wave * 0.06
-                if (combo.contains("shake") || combo.contains("wobble")) dx += (sin(elapsed * 24) * 0.008 * width).toFloat()
-                if (combo.contains("spin") || combo.contains("rotate")) rotation += (sin(elapsed * 4) * 0.04).toFloat()
-            }
-            val sourceRatio = decoder.videoWidth.toFloat() / decoder.videoHeight
+            val animation = animationTransform(clip, time)
+            alpha *= animation.opacity
+            scale = (scale * animation.scale).coerceIn(0.05, 5.0)
+            dx += (animation.dx * width).toFloat()
+            dy += (animation.dy * height).toFloat()
+            rotation += animation.rotation.toFloat()
+            val quarterTurn = decoder.rotationDegrees == 90 || decoder.rotationDegrees == 270
+            val sourceWidth = if (quarterTurn) decoder.videoHeight else decoder.videoWidth
+            val sourceHeight = if (quarterTurn) decoder.videoWidth else decoder.videoHeight
+            val sourceRatio = sourceWidth.toFloat() / sourceHeight
             val destinationRatio = rect.width() / rect.height()
             val videoTexCoords = if (sourceRatio > destinationRatio) {
                 val crop = (destinationRatio / sourceRatio).coerceIn(0f, 1f)
@@ -1384,6 +1486,26 @@ internal class VideoExporter(
                 val crop = (sourceRatio / destinationRatio).coerceIn(0f, 1f)
                 val start = (1f - crop) / 2f
                 floatArrayOf(0f, 1f - start, 0f, start, 1f, 1f - start, 1f, start)
+            }
+            if (!decoder.usingBitmapFallback && decoder.rotationDegrees != 0) {
+                for (index in 0 until videoTexCoords.size step 2) {
+                    val u = videoTexCoords[index]
+                    val v = videoTexCoords[index + 1]
+                    when (decoder.rotationDegrees) {
+                        90 -> {
+                            videoTexCoords[index] = 1f - v
+                            videoTexCoords[index + 1] = u
+                        }
+                        180 -> {
+                            videoTexCoords[index] = 1f - u
+                            videoTexCoords[index + 1] = 1f - v
+                        }
+                        270 -> {
+                            videoTexCoords[index] = v
+                            videoTexCoords[index + 1] = 1f - u
+                        }
+                    }
+                }
             }
             if (decoder.usingBitmapFallback) {
                 for (index in 1 until videoTexCoords.size step 2) {
@@ -1557,24 +1679,29 @@ internal class VideoExporter(
         }
 
         private fun setGradeUniforms(program: Int, clip: Clip) {
-            GLES20.glUniform1f(requiredUniform(program, "uBrightness"), clip.number("brightness", 0.0).toFloat())
-            GLES20.glUniform1f(requiredUniform(program, "uContrast"), clip.number("contrast", 1.0).toFloat())
-            GLES20.glUniform1f(requiredUniform(program, "uSaturation"), clip.number("saturation", 1.0).toFloat())
-            optionalUniform(program, "uBuiltinGrade")?.let {
-                GLES20.glUniform1i(it, when (clip.string("lutPath").lowercase()) {
-                    "builtin://teal_orange.cube" -> 1
-                    "builtin://kodak_2383.cube" -> 2
-                    "builtin://glow.fs" -> 3
-                    else -> 0
-                })
+            val lutPath = clip.string("lutPath").lowercase()
+            val hasGrade = lutPath.isNotEmpty() && lutPath != "none"
+            val contrast = clip.number("contrast", 1.0).coerceIn(0.0, 3.0) *
+                if (hasGrade) 1.05 else 1.0
+            val saturation = clip.number("saturation", 1.0).coerceIn(0.0, 3.0) *
+                if (hasGrade) 1.05 else 1.0
+            val (redBias, greenBias, blueBias) = when (lutPath) {
+                "builtin://teal_orange.cube" -> Triple(5f / 255f, 2f / 255f, -5f / 255f)
+                "builtin://kodak_2383.cube" -> Triple(7f / 255f, 2f / 255f, -5f / 255f)
+                else -> Triple(0f, 0f, 0f)
             }
-            optionalUniform(program, "uTexelSize")?.let {
-                GLES20.glUniform2f(
-                    it,
-                    1f / width.coerceAtLeast(1),
-                    1f / height.coerceAtLeast(1),
-                )
-            }
+            GLES20.glUniform1f(
+                requiredUniform(program, "uBrightness"),
+                clip.number("brightness", 0.0).coerceIn(-1.0, 1.0).toFloat(),
+            )
+            GLES20.glUniform1f(requiredUniform(program, "uContrast"), contrast.toFloat())
+            GLES20.glUniform1f(requiredUniform(program, "uSaturation"), saturation.toFloat())
+            GLES20.glUniform3f(
+                requiredUniform(program, "uGradeBias"),
+                redBias,
+                greenBias,
+                blueBias,
+            )
         }
 
         private fun bindLut(program: Int, path: String) {
@@ -1819,8 +1946,7 @@ internal class VideoExporter(
                 uniform float uContrast;
                 uniform float uSaturation;
                 uniform float uEffectAlpha;
-                uniform int uBuiltinGrade;
-                uniform vec2 uTexelSize;
+                uniform vec3 uGradeBias;
                 uniform float uLutSize;
                 uniform int uHasLut;
                 uniform vec3 uDomainMin;
@@ -1830,20 +1956,7 @@ internal class VideoExporter(
                     vec3 c = (source - vec3(0.5)) * uContrast + vec3(0.5 + uBrightness);
                     float luma = dot(c, vec3(0.213, 0.715, 0.072));
                     c = mix(vec3(luma), c, uSaturation);
-                    if (uBuiltinGrade == 1) {
-                        float shadows = 1.0 - smoothstep(0.12, 0.62, luma);
-                        float highlights = smoothstep(0.38, 0.88, luma);
-                        c += vec3(-0.025, 0.055, 0.075) * shadows;
-                        c += vec3(0.085, 0.032, -0.022) * highlights;
-                    } else if (uBuiltinGrade == 2) {
-                        c = (c - vec3(0.5)) * 1.12 + vec3(0.5);
-                        float filmLuma = dot(c, vec3(0.213, 0.715, 0.072));
-                        c = mix(vec3(filmLuma), c, 1.08);
-                        c += vec3(0.035, 0.014, -0.012) * smoothstep(0.15, 0.85, filmLuma);
-                    } else if (uBuiltinGrade == 3) {
-                        float glow = smoothstep(0.52, 0.94, luma);
-                        c += vec3(0.045) * glow;
-                    }
+                    c += uGradeBias;
                     if (uHasLut == 1) {
                         vec3 p = clamp((c - uDomainMin) / (uDomainMax - uDomainMin), 0.0, 1.0);
                         float blue = p.b * (uLutSize - 1.0);
@@ -1869,18 +1982,7 @@ internal class VideoExporter(
                 void main() {
                     if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    vec3 color = src.rgb;
-                    if (uBuiltinGrade == 3) {
-                        vec2 offset = uTexelSize * 3.0;
-                        vec3 bloom = (
-                            texture2D(uTexture, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(offset.x, -offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(-offset.x, offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(offset.x, offset.y)).rgb
-                        ) * 0.25;
-                        color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
-                    }
-                    gl_FragColor = vec4(grade(color), src.a * uAlpha);
+                    gl_FragColor = vec4(grade(src.rgb), src.a * uAlpha);
                 }
             """
             private val BITMAP_VIDEO_SHADER = """
@@ -1894,18 +1996,7 @@ internal class VideoExporter(
                 void main() {
                     if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    vec3 color = src.rgb;
-                    if (uBuiltinGrade == 3) {
-                        vec2 offset = uTexelSize * 3.0;
-                        vec3 bloom = (
-                            texture2D(uTexture, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(offset.x, -offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(-offset.x, offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(offset.x, offset.y)).rgb
-                        ) * 0.25;
-                        color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
-                    }
-                    gl_FragColor = vec4(grade(color), src.a * uAlpha);
+                    gl_FragColor = vec4(grade(src.rgb), src.a * uAlpha);
                 }
             """
             private val FILTER_SHADER = """
@@ -1916,18 +2007,7 @@ internal class VideoExporter(
                 $GRADE_FUNCTION
                 void main() {
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    vec3 color = src.rgb;
-                    if (uBuiltinGrade == 3) {
-                        vec2 offset = uTexelSize * 3.0;
-                        vec3 bloom = (
-                            texture2D(uTexture, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(offset.x, -offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(-offset.x, offset.y)).rgb +
-                            texture2D(uTexture, vTexCoord + vec2(offset.x, offset.y)).rgb
-                        ) * 0.25;
-                        color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
-                    }
-                    gl_FragColor = vec4(mix(src.rgb, grade(color), uEffectAlpha), src.a * uAlpha);
+                    gl_FragColor = vec4(mix(src.rgb, grade(src.rgb), uEffectAlpha), src.a * uAlpha);
                 }
             """
             private const val OVERLAY_SHADER = """
