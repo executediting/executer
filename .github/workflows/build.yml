@@ -111,9 +111,12 @@ jobs:
               if count != 1:
                   raise RuntimeError(f"Could not configure the release build type in {gradle}")
           if "androidx.core:core:" not in txt:
-              txt, count = re.subn(r'(dependencies\s*\{)', r'\1\n' + dependency, txt, count=1)
-              if count != 1:
-                  raise RuntimeError(f"Could not add FileProvider dependency to {gradle}")
+              if re.search(r'(?m)^\s*dependencies\s*\{', txt):
+                  txt, count = re.subn(r'(dependencies\s*\{)', r'\1\n' + dependency, txt, count=1)
+                  if count != 1:
+                      raise RuntimeError(f"Could not add FileProvider dependency to {gradle}")
+              else:
+                  txt = txt.rstrip() + "\n\ndependencies {\n" + dependency + "}\n"
           open(gradle, "w").write(txt)
           PY
           mkdir -p android/app/src/main/res/xml
