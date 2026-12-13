@@ -45,25 +45,25 @@ jobs:
               raise SystemExit(f"Expected one compileSdk setting in {gradle_file}, found {replacements}")
           gradle_file.write_text(updated)
 
-          settings_gradle_file = Path("android/settings.gradle.kts")
-          settings_contents = settings_gradle_file.read_text()
-          settings_contents += """
+          root_gradle_file = Path("android/build.gradle.kts")
+          root_contents = root_gradle_file.read_text()
+          root_contents = """
 
-          gradle.beforeProject { project ->
-              project.afterEvaluate {
-                  val androidExtension = project.extensions.findByName("android")
+          subprojects {
+              afterEvaluate {
+                  val androidExtension = extensions.findByName("android")
                   if (androidExtension != null) {
                       val compileSdkSetter = androidExtension.javaClass.methods.firstOrNull {
                           it.parameterCount == 1 &&
                               it.parameterTypes[0] == Int::class.javaPrimitiveType &&
                               it.name in setOf("setCompileSdk", "setCompileSdkVersion", "compileSdkVersion")
-                      } ?: error("No Android compile SDK setter found for ${project.path}")
+                      } ?: error("No Android compile SDK setter found for $path")
                       compileSdkSetter.invoke(androidExtension, 36)
                   }
               }
           }
-          """
-          settings_gradle_file.write_text(settings_contents)
+          """ + root_contents
+          root_gradle_file.write_text(root_contents)
           PY
           flutter pub get
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
