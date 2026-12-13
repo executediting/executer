@@ -1,4 +1,4 @@
-name: Build Executor Studio v2 (Android APK & Windows EXE)
+name: Build Executer Pro (Android APK & Windows EXE)
 
 on:
   push:
@@ -30,11 +30,17 @@ jobs:
           import re
           from pathlib import Path
 
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          contents = manifest.read_text()
+          updated, replacements = re.subn(r'android:label="[^"]+"', 'android:label="Executer Pro"', contents)
+          if replacements != 1:
+              raise SystemExit(f"Expected one Android app label in {manifest}, found {replacements}")
+          manifest.write_text(updated)
+
           gradle_files = (Path("android/app/build.gradle.kts"), Path("android/app/build.gradle"))
           gradle_file = next((path for path in gradle_files if path.is_file()), None)
           if gradle_file is None:
               raise SystemExit("Flutter did not generate an Android app Gradle file")
-
           contents = gradle_file.read_text()
           updated, replacements = re.subn(
               r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)(?:flutter\.compileSdkVersion|\d+)",
@@ -45,10 +51,12 @@ jobs:
               raise SystemExit(f"Expected one compileSdk setting in {gradle_file}, found {replacements}")
           gradle_file.write_text(updated)
 
-          root_gradle_file = Path("android/build.gradle.kts")
-          root_contents = root_gradle_file.read_text()
-          root_contents = """
-
+          root_gradle_files = (Path("android/build.gradle.kts"), Path("android/build.gradle"))
+          root_gradle_file = next((path for path in root_gradle_files if path.is_file()), None)
+          if root_gradle_file is None:
+              raise SystemExit("Flutter did not generate an Android root Gradle file")
+          if root_gradle_file.suffix == ".kts":
+              hook = """
           subprojects {
               afterEvaluate {
                   val androidExtension = extensions.findByName("android")
@@ -62,8 +70,27 @@ jobs:
                   }
               }
           }
-          """ + root_contents
-          root_gradle_file.write_text(root_contents)
+          """
+          else:
+              hook = """
+          subprojects {
+              afterEvaluate {
+                  def androidExtension = extensions.findByName("android")
+                  if (androidExtension != null) {
+                      def compileSdkSetter = androidExtension.class.methods.find {
+                          it.parameterCount == 1 &&
+                              it.parameterTypes[0] == Integer.TYPE &&
+                              it.name in ["setCompileSdk", "setCompileSdkVersion", "compileSdkVersion"]
+                      }
+                      if (compileSdkSetter == null) {
+                          throw new GradleException("No Android compile SDK setter found for ${path}")
+                      }
+                      compileSdkSetter.invoke(androidExtension, 36)
+                  }
+              }
+          }
+          """
+          root_gradle_file.write_text(hook + root_gradle_file.read_text())
           PY
           flutter pub get
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
@@ -75,7 +102,7 @@ jobs:
           flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
-          name: ExecutorStudioV2-Android-APK
+          name: ExecuterPro-Android-APK
           path: app_flutter/build/app/outputs/flutter-apk/app-release.apk
 
   build-windows:
@@ -98,11 +125,22 @@ jobs:
         run: |
           flutter create --platforms=windows .
           flutter pub get
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          main_cpp = Path("windows/runner/main.cpp")
+          contents = main_cpp.read_text()
+          updated, replacements = re.subn(r'window\.Create\(L"[^"]*"', 'window.Create(L"Executer Pro"', contents)
+          if replacements != 1:
+              raise SystemExit(f"Expected one Windows window title in {main_cpp}, found {replacements}")
+          main_cpp.write_text(updated)
+          PY
           cmake -S ../engine_cpp -B ../build_win -DCMAKE_BUILD_TYPE=Release
           cmake --build ../build_win --config Release
           flutter build windows --release
           Copy-Item "../build_win/Release/executor_engine.dll" "build/windows/x64/runner/Release/" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: ExecutorStudioV2-Windows-x64
+          name: ExecuterPro-Windows-x64
           path: app_flutter/build/windows/x64/runner/Release/

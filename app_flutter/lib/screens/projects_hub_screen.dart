@@ -79,7 +79,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       backgroundColor: const Color(0xFF0A0D14),
       appBar: AppBar(
         backgroundColor: const Color(0xFF101522),
-        title: const Text('Executor Studio v2', style: TextStyle(fontWeight: FontWeight.w700)),
+        title: const Text('Executer Pro', style: TextStyle(fontWeight: FontWeight.w700)),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),

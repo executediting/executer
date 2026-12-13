@@ -20,7 +20,7 @@ class ExecutorStudioV2App extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Executor Studio v2',
+      title: 'Executer Pro',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true),
       home: ProjectsHubScreen(engine: engine, profile: profile),
