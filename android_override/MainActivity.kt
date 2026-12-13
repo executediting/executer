@@ -57,6 +57,13 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(versionCode)
                     }
+                    "getMediaDurationSec" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        thread(name = "executer-media-duration") {
+                            val durationSec = getMediaDurationSec(path)
+                            runOnUiThread { result.success(durationSec) }
+                        }
+                    }
                     "downloadAndInstallApk" -> {
                         val apkUrl = call.argument<String>("url")
                         if (apkUrl.isNullOrBlank()) {
@@ -120,6 +127,26 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun getMediaDurationSec(path: String): Double {
+        if (path.isBlank()) return 0.0
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val durMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?: return 0.0
+            durMs.coerceAtLeast(0L) / 1000.0
+        } catch (_: Exception) {
+            0.0
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun downloadAndInstallApk(apkUrl: String, result: MethodChannel.Result) {

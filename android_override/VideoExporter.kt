@@ -25,6 +25,7 @@ import android.os.HandlerThread
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.view.Surface
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
@@ -118,9 +119,19 @@ internal class VideoExporter(
         val outputFile = File(workDir, "output.mp4")
         try {
             val luts = mutableMapOf<String, CubeLut>()
-            for (clip in clips) {
-                val path = clip.string("lutPath")
-                if (path.isNotBlank()) luts[path] = CubeLut.load(path)
+            for (path in clips.map { it.string("lutPath") }.distinct()) {
+                if (path.isBlank() || path.equals("none", ignoreCase = true) ||
+                    path.startsWith("builtin://", ignoreCase = true)) continue
+                val file = File(path)
+                if (!file.isFile || !file.exists() || !file.canRead()) {
+                    Log.w("VideoExporter", "Ignoring unavailable LUT file: $path")
+                    continue
+                }
+                try {
+                    luts[path] = CubeLut.load(path)
+                } catch (error: Exception) {
+                    Log.w("VideoExporter", "Ignoring invalid LUT file: $path", error)
+                }
             }
             encodeVideo(videoFile, videoClips, clips, luts, width, height, fps, bitrate, codec, frameCount)
             onProgress(0.82)
@@ -486,8 +497,12 @@ internal class VideoExporter(
         private var pendingTimeUs = 0L
         private var pendingFlags = 0
         private var currentTimeUs = Long.MIN_VALUE
-        private val sourceStartUs = (clip.inPoint * 1_000_000).toLong()
-        private val sourceEndUs = sourceStartUs + (clip.duration * clip.speed * 1_000_000).toLong()
+        private val requestedSourceStartUs = (clip.inPoint * 1_000_000).toLong()
+        private val requestedSourceSpanUs = (clip.duration * clip.speed * 1_000_000).toLong()
+        private var sourceDurationUs = Long.MAX_VALUE
+        private var sourceStartUs = requestedSourceStartUs
+        private var sourceEndUs = requestedSourceStartUs + requestedSourceSpanUs
+        private var sourceStartWasClamped = false
         val textureMatrix = FloatArray(16)
         var videoWidth: Int = 0
             private set
@@ -511,10 +526,12 @@ internal class VideoExporter(
                 val sourceDurationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
                     format.getLong(MediaFormat.KEY_DURATION)
                 } else Long.MAX_VALUE
-                require(sourceStartUs < sourceDurationUs &&
-                    (sourceDurationUs == Long.MAX_VALUE || sourceEndUs <= sourceDurationUs + 1_000)) {
-                    "Video clip '${clip.string("label", clip.path)}' requests frames beyond the source duration."
-                }
+                this.sourceDurationUs = sourceDurationUs.coerceAtLeast(0L)
+                val maxSourceTimeUs = (this.sourceDurationUs - 1_000L).coerceAtLeast(0L)
+                sourceStartUs = requestedSourceStartUs.coerceIn(0L, maxSourceTimeUs)
+                sourceStartWasClamped = requestedSourceStartUs > maxSourceTimeUs
+                val requestedEndUs = requestedSourceStartUs + requestedSourceSpanUs
+                sourceEndUs = minOf(requestedEndUs, this.sourceDurationUs)
                 extractor.selectTrack(videoTrack)
                 extractor.seekTo(sourceStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 videoWidth = format.getInteger(MediaFormat.KEY_WIDTH)
@@ -535,11 +552,13 @@ internal class VideoExporter(
 
         fun renderAt(targetTimeUs: Long): Boolean {
             val codec = decoder ?: error("Video decoder is closed.")
+            val maxSourceTimeUs = (sourceDurationUs - 1_000L).coerceAtLeast(0L)
+            val boundedTargetUs = targetTimeUs.coerceIn(0L, maxSourceTimeUs)
             var attempts = 0
             while (attempts++ < 10_000) {
                 if (pendingIndex >= 0) {
-                    if (pendingTimeUs > targetTimeUs) return currentTimeUs != Long.MIN_VALUE
-                    releasePending(codec, render = pendingTimeUs >= sourceStartUs)
+                    if (pendingTimeUs > boundedTargetUs) return currentTimeUs != Long.MIN_VALUE
+                    releasePending(codec, render = shouldRenderPending())
                     continue
                 }
                 if (!inputDone) queueInput(codec)
@@ -557,16 +576,19 @@ internal class VideoExporter(
                         pendingFlags = info.flags
                         if (info.size == 0 || info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             releasePending(codec, render = false)
-                        } else if (pendingTimeUs > targetTimeUs) {
+                        } else if (pendingTimeUs > boundedTargetUs) {
                             return currentTimeUs != Long.MIN_VALUE
                         } else {
-                            releasePending(codec, render = pendingTimeUs >= sourceStartUs)
+                            releasePending(codec, render = shouldRenderPending())
                         }
                     }
                 }
             }
             error("Video decoder stalled while reading '${clip.string("label", clip.path)}'.")
         }
+
+        private fun shouldRenderPending() =
+            pendingTimeUs >= sourceStartUs || sourceStartWasClamped
 
         private fun queueInput(codec: MediaCodec) {
             val index = codec.dequeueInputBuffer(0)
@@ -667,8 +689,12 @@ internal class VideoExporter(
             val sourceRate = sourceFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             val sourceChannels = sourceFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             val sourceStart = (clip.inPoint * 1_000_000).toLong()
-            val sourceEnd = sourceStart + (clip.duration * clip.speed * 1_000_000).toLong()
-            extractor.seekTo(sourceStart, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val sourceDurationUs = if (sourceFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                sourceFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+            } else Long.MAX_VALUE
+            val requestedSourceEnd = sourceStart + (clip.duration * clip.speed * 1_000_000).toLong()
+            val sourceEnd = minOf(requestedSourceEnd, sourceDurationUs)
+            extractor.seekTo(minOf(sourceStart, sourceDurationUs), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             decoder = MediaCodec.createDecoderByType(mime)
             decoder.configure(sourceFormat, null, null, 0)
             decoder.start()
@@ -1288,6 +1314,20 @@ internal class VideoExporter(
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uBrightness"), clip.number("brightness", 0.0).toFloat())
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uContrast"), clip.number("contrast", 1.0).toFloat())
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uSaturation"), clip.number("saturation", 1.0).toFloat())
+            GLES20.glUniform1i(
+                GLES20.glGetUniformLocation(program, "uBuiltinGrade"),
+                when (clip.string("lutPath").lowercase()) {
+                    "builtin://teal_orange.cube" -> 1
+                    "builtin://kodak_2383.cube" -> 2
+                    "builtin://glow.fs" -> 3
+                    else -> 0
+                },
+            )
+            GLES20.glUniform2f(
+                GLES20.glGetUniformLocation(program, "uTexelSize"),
+                1f / width.coerceAtLeast(1),
+                1f / height.coerceAtLeast(1),
+            )
         }
 
         private fun bindLut(program: Int, path: String) {
@@ -1455,6 +1495,8 @@ internal class VideoExporter(
                 uniform float uContrast;
                 uniform float uSaturation;
                 uniform float uEffectAlpha;
+                uniform int uBuiltinGrade;
+                uniform vec2 uTexelSize;
                 uniform float uLutSize;
                 uniform int uHasLut;
                 uniform vec3 uDomainMin;
@@ -1464,6 +1506,20 @@ internal class VideoExporter(
                     vec3 c = (source - vec3(0.5)) * uContrast + vec3(0.5 + uBrightness);
                     float luma = dot(c, vec3(0.213, 0.715, 0.072));
                     c = mix(vec3(luma), c, uSaturation);
+                    if (uBuiltinGrade == 1) {
+                        float shadows = 1.0 - smoothstep(0.12, 0.62, luma);
+                        float highlights = smoothstep(0.38, 0.88, luma);
+                        c += vec3(-0.025, 0.055, 0.075) * shadows;
+                        c += vec3(0.085, 0.032, -0.022) * highlights;
+                    } else if (uBuiltinGrade == 2) {
+                        c = (c - vec3(0.5)) * 1.12 + vec3(0.5);
+                        float filmLuma = dot(c, vec3(0.213, 0.715, 0.072));
+                        c = mix(vec3(filmLuma), c, 1.08);
+                        c += vec3(0.035, 0.014, -0.012) * smoothstep(0.15, 0.85, filmLuma);
+                    } else if (uBuiltinGrade == 3) {
+                        float glow = smoothstep(0.52, 0.94, luma);
+                        c += vec3(0.045) * glow;
+                    }
                     if (uHasLut == 1) {
                         vec3 p = clamp((c - uDomainMin) / (uDomainMax - uDomainMin), 0.0, 1.0);
                         float blue = p.b * (uLutSize - 1.0);
@@ -1490,7 +1546,18 @@ internal class VideoExporter(
                 void main() {
                     if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
                     vec4 src = texture2D(uVideo, vTexCoord);
-                    gl_FragColor = vec4(grade(src.rgb), src.a * uAlpha);
+                    vec3 color = src.rgb;
+                    if (uBuiltinGrade == 3) {
+                        vec2 offset = uTexelSize * 3.0;
+                        vec3 bloom = (
+                            texture2D(uVideo, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
+                            texture2D(uVideo, vTexCoord + vec2(offset.x, -offset.y)).rgb +
+                            texture2D(uVideo, vTexCoord + vec2(-offset.x, offset.y)).rgb +
+                            texture2D(uVideo, vTexCoord + vec2(offset.x, offset.y)).rgb
+                        ) * 0.25;
+                        color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
+                    }
+                    gl_FragColor = vec4(grade(color), src.a * uAlpha);
                 }
             """
             private val FILTER_SHADER = """
@@ -1501,7 +1568,18 @@ internal class VideoExporter(
                 $GRADE_FUNCTION
                 void main() {
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    gl_FragColor = vec4(mix(src.rgb, grade(src.rgb), uEffectAlpha), src.a * uAlpha);
+                    vec3 color = src.rgb;
+                    if (uBuiltinGrade == 3) {
+                        vec2 offset = uTexelSize * 3.0;
+                        vec3 bloom = (
+                            texture2D(uTexture, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(offset.x, -offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(-offset.x, offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(offset.x, offset.y)).rgb
+                        ) * 0.25;
+                        color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
+                    }
+                    gl_FragColor = vec4(mix(src.rgb, grade(color), uEffectAlpha), src.a * uAlpha);
                 }
             """
             private const val OVERLAY_SHADER = """

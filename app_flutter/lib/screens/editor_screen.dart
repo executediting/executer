@@ -492,18 +492,20 @@ class _EditorScreenState extends State<EditorScreen> {
     double cursor = _proj.clips.where((c) => c.trackType == trackType).fold(0.0, (m, c) => c.end > m ? c.end : m);
     for (final f in res.files) {
       if (f.path == null) continue;
+      final mediaDuration = await NativeMedia.getMediaDurationSec(f.path!);
+      final clipDuration = mediaDuration > 0.1 ? mediaDuration : 10.0;
       final c = TimelineClip(
         id: 'clip_${DateTime.now().microsecondsSinceEpoch}_${_proj.clips.length}',
         trackType: trackType,
         mediaUri: f.path!,
         label: f.name,
         start: cursor,
-        end: cursor + 10.0,
+        end: cursor + clipDuration,
         layout: trackType == 'broll' ? 'pip' : 'fullscreen',
       );
       _proj.clips.add(c);
       _selectedClipId = c.id;
-      cursor += 10.0;
+      cursor += clipDuration;
     }
     setState(() {});
     await _saveProject();

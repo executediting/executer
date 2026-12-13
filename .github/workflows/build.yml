@@ -213,12 +213,16 @@ jobs:
             --build-number=${{ github.run_number }} \
             --build-name=2.0.${{ github.run_number }}
           cp build/app/outputs/flutter-apk/app-release.apk "../ExecuterPro-v2.0.${{ github.run_number }}.apk"
-          printf '{"versionCode": %s, "versionName": "2.0.%s", "apkName": "ExecuterPro-v2.0.%s.apk"}\n' \
-            "${{ github.run_number }}" "${{ github.run_number }}" "${{ github.run_number }}" > ../version.json
+          printf '{"versionCode": %s, "versionName": "2.0.%s", "apkName": "ExecuterPro-v2.0.%s.apk", "apkUrl": "https://github.com/executediting/executer/releases/download/v2.0.%s/ExecuterPro-v2.0.%s.apk"}\n' \
+            "${{ github.run_number }}" "${{ github.run_number }}" "${{ github.run_number }}" \
+            "${{ github.run_number }}" "${{ github.run_number }}" > ../version.json
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v2.0.${{ github.run_number }}
           name: Executer Pro 2.0.${{ github.run_number }}
+          make_latest: true
+          draft: false
+          prerelease: false
           files: |
             ExecuterPro-v2.0.${{ github.run_number }}.apk
             version.json

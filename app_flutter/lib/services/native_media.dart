@@ -33,6 +33,20 @@ class NativeMedia {
     return await _ch.invokeMethod<int>('getAppVersionCode') ?? 0;
   }
 
+  static Future<double> getMediaDurationSec(String path) async {
+    if (!Platform.isAndroid) return 0.0;
+    try {
+      final duration = await _ch.invokeMethod<num>(
+        'getMediaDurationSec',
+        {'path': path},
+      );
+      final seconds = duration?.toDouble() ?? 0.0;
+      return seconds.isFinite && seconds > 0.0 ? seconds : 0.0;
+    } on Exception {
+      return 0.0;
+    }
+  }
+
   static Future<void> downloadAndInstallApk(String url) async {
     if (!Platform.isAndroid) return;
     await _ch.invokeMethod<void>('downloadAndInstallApk', {'url': url});

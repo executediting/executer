@@ -46,17 +46,21 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
     unawaited(_checkForUpdates());
   }
 
-  Future<Map<String, dynamic>> _getReleaseJson(HttpClient client, Uri uri) async {
-    final request = await client.getUrl(uri).timeout(const Duration(seconds: 15));
+  Future<Map<String, dynamic>> _getReleaseJson(
+    HttpClient client,
+    Uri uri, {
+    String accept = 'application/json',
+  }) async {
+    final request = await client.getUrl(uri).timeout(const Duration(seconds: 12));
     request.headers
-      ..set(HttpHeaders.acceptHeader, 'application/vnd.github+json')
-      ..set(HttpHeaders.userAgentHeader, 'Executer-Pro-Updater');
-    final response = await request.close().timeout(const Duration(seconds: 15));
+      ..set(HttpHeaders.userAgentHeader, 'ExecuterPro-Android')
+      ..set(HttpHeaders.acceptHeader, accept);
+    final response = await request.close().timeout(const Duration(seconds: 12));
     if (response.statusCode != HttpStatus.ok) {
       await response.drain<void>();
-      throw HttpException('GitHub returned HTTP ${response.statusCode}.', uri: uri);
+      throw HttpException('HTTP ${response.statusCode} from ${uri.host}.', uri: uri);
     }
-    final body = await utf8.decoder.bind(response).join().timeout(const Duration(seconds: 15));
+    final body = await utf8.decoder.bind(response).join().timeout(const Duration(seconds: 12));
     final decoded = jsonDecode(body);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('GitHub returned an invalid release response.');
@@ -67,57 +71,85 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
   Future<void> _checkForUpdates({bool manual = false}) async {
     if (!Platform.isAndroid || _checkingForUpdates) return;
     _checkingForUpdates = true;
-    final client = HttpClient();
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
     try {
       final currentVersion = await NativeMedia.getAppVersionCode();
-      final release = await _getReleaseJson(
-        client,
-        Uri.https('api.github.com', '/repos/executediting/executer/releases/latest'),
-      );
-      final assets = release['assets'];
-      if (assets is! List) {
-        throw const FormatException('The latest GitHub release has no assets list.');
-      }
-
-      Map<String, dynamic>? versionAsset;
-      for (final asset in assets) {
-        if (asset is Map<String, dynamic> && asset['name'] == 'version.json') {
-          versionAsset = asset;
-          break;
-        }
-      }
-
-      int? latestVersion;
-      String? versionName;
-      String? apkName;
-      if (versionAsset != null && versionAsset['browser_download_url'] is String) {
-        final metadataUrl = Uri.tryParse(versionAsset['browser_download_url'] as String);
-        if (metadataUrl == null || metadataUrl.scheme != 'https' || metadataUrl.host != 'github.com') {
-          throw const FormatException('The release metadata URL is invalid.');
-        }
-        final metadata = await _getReleaseJson(client, metadataUrl);
+      Map<String, dynamic>? releaseMetadata;
+      Object? metadataError;
+      try {
+        final metadata = await _getReleaseJson(
+          client,
+          Uri.https(
+            'github.com',
+            '/executediting/executer/releases/latest/download/version.json',
+          ),
+        );
         final versionCode = metadata['versionCode'];
-        if (versionCode is! num || metadata['versionName'] is! String || metadata['apkName'] is! String) {
+        final versionName = metadata['versionName'];
+        final apkName = metadata['apkName'];
+        final apkUrl = metadata['apkUrl'];
+        if (versionCode is! num ||
+            versionName is! String ||
+            apkName is! String ||
+            !apkName.toLowerCase().endsWith('.apk') ||
+            apkUrl is! String) {
           throw const FormatException('The release version metadata is invalid.');
         }
-        latestVersion = versionCode.toInt();
-        versionName = metadata['versionName'] as String;
-        apkName = metadata['apkName'] as String;
-      } else {
-        final tag = release['tag_name'];
-        final match = tag is String ? RegExp(r'^v?2\.0\.(\d+)$').firstMatch(tag) : null;
-        if (match != null) {
-          latestVersion = int.tryParse(match.group(1)!);
-          versionName = tag!.replaceFirst(RegExp(r'^v'), '');
-          apkName = assets
-              .whereType<Map<String, dynamic>>()
-              .map((asset) => asset['name'])
-              .whereType<String>()
-              .firstWhere((name) => name.toLowerCase().endsWith('.apk'), orElse: () => '');
+        releaseMetadata = {
+          'versionCode': versionCode.toInt(),
+          'versionName': versionName,
+          'apkName': apkName,
+          'apkUrl': apkUrl,
+        };
+      } on Exception catch (error) {
+        metadataError = error;
+      }
+
+      if (releaseMetadata == null) {
+        try {
+          final release = await _getReleaseJson(
+            client,
+            Uri.https('api.github.com', '/repos/executediting/executer/releases/latest'),
+            accept: 'application/vnd.github+json',
+          );
+          final tag = release['tag_name'];
+          final match = tag is String ? RegExp(r'^v?2\.0\.(\d+)$').firstMatch(tag) : null;
+          final assets = release['assets'];
+          if (match == null || assets is! List) {
+            throw const FormatException('The latest GitHub release has invalid version or asset metadata.');
+          }
+          final apkAsset = assets.whereType<Map<String, dynamic>>().firstWhere(
+                (asset) =>
+                    asset['name'] is String &&
+                    (asset['name'] as String).toLowerCase().endsWith('.apk'),
+                orElse: () => <String, dynamic>{},
+              );
+          final apkName = apkAsset['name'];
+          final apkUrl = apkAsset['browser_download_url'];
+          final versionCode = release['versionCode'] is num
+              ? (release['versionCode'] as num).toInt()
+              : int.tryParse(match.group(1)!);
+          if (versionCode == null || apkName is! String || apkUrl is! String) {
+            throw const FormatException('The latest GitHub release has no downloadable APK asset.');
+          }
+          releaseMetadata = {
+            'versionCode': versionCode,
+            'versionName': tag!.replaceFirst(RegExp(r'^v'), ''),
+            'apkName': apkName,
+            'apkUrl': apkUrl,
+          };
+        } on Exception catch (fallbackError) {
+          throw HttpException(
+            'version.json request failed: $metadataError; GitHub API fallback failed: $fallbackError.',
+          );
         }
       }
 
-      if (latestVersion == null || latestVersion <= currentVersion || apkName == null || !apkName.endsWith('.apk')) {
+      final latestVersion = releaseMetadata['versionCode'] as int;
+      final versionName = releaseMetadata['versionName'] as String;
+      final apkName = releaseMetadata['apkName'] as String;
+      final apkUrl = releaseMetadata['apkUrl'] as String;
+      if (latestVersion <= currentVersion) {
         if (manual && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Executer Pro is up to date.')),
@@ -126,16 +158,11 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
         return;
       }
 
-      String? apkUrl;
-      for (final asset in assets) {
-        if (asset is Map<String, dynamic> && asset['name'] == apkName) {
-          final url = asset['browser_download_url'];
-          if (url is String) apkUrl = url;
-          break;
-        }
-      }
-      final parsedApkUrl = apkUrl == null ? null : Uri.tryParse(apkUrl);
-      if (parsedApkUrl == null || parsedApkUrl.scheme != 'https' || parsedApkUrl.host != 'github.com') {
+      final parsedApkUrl = Uri.tryParse(apkUrl);
+      if (parsedApkUrl == null ||
+          parsedApkUrl.scheme != 'https' ||
+          parsedApkUrl.host != 'github.com' ||
+          !apkName.toLowerCase().endsWith('.apk')) {
         throw const FormatException('The release APK URL is invalid.');
       }
 
@@ -209,7 +236,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       debugPrint('Executer Pro update check failed: $error');
       if (manual && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not check for updates. Please try again later.')),
+          SnackBar(content: Text('Could not check for updates: $error')),
         );
       }
     } finally {
@@ -409,15 +436,17 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       double cursor = 0.0;
       for (final f in picked.files) {
         if (f.path == null) continue;
+        final mediaDuration = await NativeMedia.getMediaDurationSec(f.path!);
+        final clipDuration = mediaDuration > 0.1 ? mediaDuration : 10.0;
         proj.clips.add(TimelineClip(
           id: 'clip_${DateTime.now().microsecondsSinceEpoch}_${proj.clips.length}',
           trackType: 'aroll',
           mediaUri: f.path!,
           label: f.name,
           start: cursor,
-          end: cursor + 10.0,
+          end: cursor + clipDuration,
         ));
-        cursor += 10.0;
+        cursor += clipDuration;
       }
     }
 
