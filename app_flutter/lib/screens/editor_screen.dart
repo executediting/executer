@@ -89,7 +89,7 @@ class _EditorScreenState extends State<EditorScreen> {
     const PluginItem(id: 'vst_1', name: 'VST3 Voice Limiter (Desktop)', kind: PluginKind.vst3Desktop, path: 'desktop://vst3', desktopOnly: true),
   ];
 
-  static const double _pxPerSec = 36.0;
+  double _pxPerSec = 36.0;
 
   bool get _isDesktop =>
       (widget.hardware?.isDesktop ?? false) || MediaQuery.of(context).size.width >= 900;
@@ -113,6 +113,7 @@ class _EditorScreenState extends State<EditorScreen> {
   @override
   void dispose() {
     _playTimer?.cancel();
+    _vp?.removeListener(_onVideoPlayerValueChanged);
     _vp?.dispose();
     _tlScroll.removeListener(_onTimelineScroll);
     _tlScroll.dispose();
@@ -131,12 +132,13 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _onTimelineScroll() {
-    if (_syncingScroll || _playing) return;
+    if (_syncingScroll) return;
+    if (_playing) _pausePlayback();
     final total = math.max(10.0, _proj.durationSec);
     final t = (_tlScroll.offset / _pxPerSec).clamp(0.0, total).toDouble();
     if ((t - _playhead).abs() > 0.01) {
       setState(() => _playhead = t);
-      _seekVideoPlayer(t);
+      _syncVideoPlayerToPlayhead();
     }
   }
 
@@ -183,10 +185,12 @@ class _EditorScreenState extends State<EditorScreen> {
       _vpMediaPath = active.mediaUri;
       final ctrl = VideoPlayerController.file(File(active.mediaUri));
       _vp = ctrl;
+      old?.removeListener(_onVideoPlayerValueChanged);
       await old?.dispose();
       try {
         await ctrl.initialize();
         if (!mounted) return;
+        ctrl.addListener(_onVideoPlayerValueChanged);
         // Update clip duration if it was still default 10.0s on a longer/shorter real video
         final realDur = ctrl.value.duration.inMilliseconds / 1000.0;
         if (realDur > 0.5 && (active.end - active.start - 10.0).abs() < 0.01 && _proj.clips.length == 1) {
@@ -216,37 +220,190 @@ class _EditorScreenState extends State<EditorScreen> {
         : (active?.volume ?? 1.0).clamp(0.0, 1.0).toDouble());
   }
 
+  void _onVideoPlayerValueChanged() {
+    final ctrl = _vp;
+    if (!mounted || !_playing || !Platform.isAndroid || ctrl == null || !ctrl.value.isInitialized) return;
+
+    final active = _proj.clips
+        .where((c) =>
+            c.trackType == 'aroll' &&
+            c.mediaUri == _vpMediaPath &&
+            _playhead >= c.start &&
+            _playhead <= c.end)
+        .firstOrNull;
+    if (active == null) return;
+
+    final positionSec = ctrl.value.position.inMilliseconds / 1000.0;
+    final clipPosition = (positionSec - active.inPoint).clamp(0.0, active.end - active.start).toDouble();
+    final next = (active.start + clipPosition).clamp(0.0, _proj.durationSec).toDouble();
+    if ((next - _playhead).abs() > 0.005) {
+      setState(() => _playhead = next);
+      _scrollTimelineTo(next);
+    }
+
+    if (next >= active.end || !ctrl.value.isPlaying) {
+      _pausePlayback();
+    }
+  }
+
+  void _pausePlayback() {
+    _playTimer?.cancel();
+    _vp?.pause();
+    if (_playing && mounted) setState(() => _playing = false);
+  }
+
   void _stepFrame(int deltaFrames) {
-    if (_playing) _togglePlay();
+    if (_playing) _pausePlayback();
     final step = 1.0 / math.max(24, _proj.exportFps);
     final total = math.max(10.0, _proj.durationSec);
     final next = (_playhead + deltaFrames * step).clamp(0.0, total).toDouble();
     setState(() => _playhead = next);
     _scrollTimelineTo(next);
-    _seekVideoPlayer(next);
+    _syncVideoPlayerToPlayhead();
   }
 
-  void _togglePlay() {
+  Future<void> _togglePlay() async {
     if (_playing) {
-      _playTimer?.cancel();
-      _vp?.pause();
-      setState(() => _playing = false);
+      _pausePlayback();
     } else {
-      final total = math.max(10.0, _proj.durationSec);
-      _vp?.play();
+      final total = math.max(10.0, _proj.durationSec).toDouble();
+      final ctrl = _vp;
+      var controllerSynced = false;
+      if (Platform.isAndroid && ctrl != null && ctrl.value.isInitialized) {
+        final active = _proj.clips
+            .where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead <= c.end)
+            .firstOrNull;
+        if (active != null) {
+          await _seekVideoPlayer(_playhead);
+          if (!mounted) return;
+          await ctrl.play();
+          controllerSynced = true;
+        } else {
+          await ctrl.play();
+        }
+      } else {
+        _vp?.play();
+      }
       setState(() => _playing = true);
-      _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
-        if (!mounted) return;
-        setState(() {
-          _playhead += 0.033;
-          if (_playhead >= total) {
-            _playhead = 0.0;
-            _seekVideoPlayer(0.0);
-          }
+      if (!controllerSynced) {
+        _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
+          if (!mounted) return;
+          setState(() {
+            _playhead += 0.033;
+            if (_playhead >= total) {
+              _playhead = 0.0;
+              _seekVideoPlayer(0.0);
+            }
+          });
+          _scrollTimelineTo(_playhead);
         });
-        _scrollTimelineTo(_playhead);
-      });
+      }
     }
+  }
+
+  Map<String, double> _previewAnimationValues(TimelineClip clip) {
+    final elapsed = (_playhead - clip.start).clamp(0.0, clip.end - clip.start).toDouble();
+    final duration = math.max(0.01, clip.animDuration).toDouble();
+    var scale = clip.scale;
+    var opacity = clip.opacity.clamp(0.0, 1.0).toDouble();
+    var dx = 0.0;
+    var dy = 0.0;
+    var rotation = clip.rotation;
+
+    void apply(String key, double progress) {
+      if (key.isEmpty) return;
+      final name = key.toLowerCase();
+      final p = progress.clamp(0.0, 1.0).toDouble();
+      if (name.contains('fade') || name.contains('appear') || name.contains('vanish') || name.contains('flash')) {
+        opacity *= p;
+      }
+      if (name.contains('zoom') || name.contains('pop') || name.contains('scale') || name.contains('bounce') || name.contains('snap')) {
+        final factor = 0.72 + (0.28 * p);
+        scale *= factor;
+      }
+      if (name.contains('left')) dx -= (1.0 - p) * 0.22;
+      if (name.contains('right')) dx += (1.0 - p) * 0.22;
+      if (name.contains('up')) dy -= (1.0 - p) * 0.22;
+      if (name.contains('down')) dy += (1.0 - p) * 0.22;
+      if (name.contains('spin') || name.contains('rotate') || name.contains('tilt') || name.contains('flip')) {
+        rotation += (1.0 - p) * 0.15;
+      }
+    }
+
+    if (clip.inAnimation.isNotEmpty && elapsed < duration) {
+      apply(clip.inAnimation, Curves.easeOutCubic.transform((elapsed / duration).clamp(0.0, 1.0).toDouble()));
+    }
+    final remaining = clip.end - _playhead;
+    if (clip.outAnimation.isNotEmpty && remaining < duration) {
+      apply(
+        clip.outAnimation,
+        Curves.easeInCubic.transform((remaining / duration).clamp(0.0, 1.0).toDouble()),
+      );
+    }
+    if (clip.comboAnimation.isNotEmpty) {
+      final wave = (math.sin((elapsed / duration) * math.pi * 2.0) + 1.0) / 2.0;
+      final key = clip.comboAnimation.toLowerCase();
+      if (key.contains('fade') || key.contains('flash') || key.contains('glitch') || key.contains('pulse')) {
+        opacity *= 0.82 + (wave * 0.18);
+      }
+      if (key.contains('zoom') || key.contains('pop') || key.contains('scale') || key.contains('bounce') || key.contains('pulse')) {
+        scale *= 0.97 + (wave * 0.06);
+      }
+      if (key.contains('shake') || key.contains('wobble') || key.contains('earthquake')) {
+        dx += math.sin(elapsed * 24.0) * 0.008;
+      }
+      if (key.contains('spin') || key.contains('rotate') || key.contains('tilt')) {
+        rotation += math.sin(elapsed * 4.0) * 0.04;
+      }
+    }
+
+    return {
+      'scale': scale.clamp(0.05, 5.0).toDouble(),
+      'opacity': opacity.clamp(0.0, 1.0).toDouble(),
+      'dx': dx,
+      'dy': dy,
+      'rotation': rotation,
+    };
+  }
+
+  List<double> _previewColorMatrix(TimelineClip? adj) {
+    final lut = (adj?.lutPath ?? '').toLowerCase();
+    final brightness = (adj?.brightness ?? 0.0).clamp(-1.0, 1.0).toDouble();
+    var contrast = (adj?.contrast ?? 1.0).clamp(0.0, 3.0).toDouble();
+    var saturation = (adj?.saturation ?? 1.0).clamp(0.0, 3.0).toDouble();
+    var redBias = brightness * 255.0;
+    var greenBias = brightness * 255.0;
+    var blueBias = brightness * 255.0;
+
+    if (lut.isNotEmpty) {
+      contrast *= 1.05;
+      saturation *= 1.05;
+      if (lut.contains('teal') || lut.contains('orange')) {
+        redBias += 5.0;
+        greenBias += 2.0;
+        blueBias -= 5.0;
+      } else if (lut.contains('kodak') || lut.contains('warm')) {
+        redBias += 7.0;
+        greenBias += 2.0;
+        blueBias -= 5.0;
+      }
+    }
+
+    final sr = (1.0 - saturation) * 0.213;
+    final sg = (1.0 - saturation) * 0.715;
+    final sb = (1.0 - saturation) * 0.072;
+    final offset = 128.0 * (1.0 - contrast);
+    return [
+      (sr + saturation) * contrast, sg * contrast, sb * contrast, 0.0, redBias + offset,
+      sr * contrast, (sg + saturation) * contrast, sb * contrast, 0.0, greenBias + offset,
+      sr * contrast, sg * contrast, (sb + saturation) * contrast, 0.0, blueBias + offset,
+      0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+  }
+
+  void _setTimelineZoom(double value) {
+    setState(() => _pxPerSec = value.clamp(14.0, 120.0).toDouble());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollTimelineTo(_playhead));
   }
 
   void _pushUndo() {
@@ -820,6 +977,10 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
     final adj = activeClips.where((c) => c.trackType == 'adj').toList();
     final texts = activeClips.where((c) => c.trackType == 'text').toList();
     final ctrl = _vp;
+    final videoClip = aroll.firstOrNull;
+    final animation = videoClip == null
+        ? const <String, double>{'scale': 1.0, 'opacity': 1.0, 'dx': 0.0, 'dy': 0.0, 'rotation': 0.0}
+        : _previewAnimationValues(videoClip);
 
     return Container(
       width: double.infinity,
@@ -833,13 +994,28 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
               fit: StackFit.expand,
               children: [
                 if (ctrl != null && ctrl.value.isInitialized)
-                  FittedBox(
-                    fit: BoxFit.cover,
-                    clipBehavior: Clip.hardEdge,
-                    child: SizedBox(
-                      width: ctrl.value.size.width,
-                      height: ctrl.value.size.height,
-                      child: VideoPlayer(ctrl),
+                  FractionalTranslation(
+                    translation: Offset(animation['dx']!, animation['dy']!),
+                    child: Transform.rotate(
+                      angle: animation['rotation']!,
+                      child: Transform.scale(
+                        scale: animation['scale']!,
+                        child: Opacity(
+                          opacity: animation['opacity']!,
+                          child: ColorFiltered(
+                            colorFilter: ColorFilter.matrix(_previewColorMatrix(adj.firstOrNull)),
+                            child: FittedBox(
+                              fit: BoxFit.cover,
+                              clipBehavior: Clip.hardEdge,
+                              child: SizedBox(
+                                width: ctrl.value.size.width,
+                                height: ctrl.value.size.height,
+                                child: VideoPlayer(ctrl),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   )
                 else
@@ -2026,10 +2202,93 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                   ),
                 ),
               ),
+              Positioned(
+                top: 1,
+                right: 4,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: const Color(0xE610131A),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: const Color(0xFF334155)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'Zoom out',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints.tightFor(width: 28, height: 20),
+                        padding: EdgeInsets.zero,
+                        onPressed: () => _setTimelineZoom(_pxPerSec / 1.15),
+                        icon: const Icon(Icons.remove, size: 14, color: Colors.white),
+                      ),
+                      IconButton(
+                        tooltip: 'Zoom in',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints.tightFor(width: 28, height: 20),
+                        padding: EdgeInsets.zero,
+                        onPressed: () => _setTimelineZoom(_pxPerSec * 1.15),
+                        icon: const Icon(Icons.add, size: 14, color: Colors.white),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
         );
       },
+    );
+  }
+
+  void _trimClip(TimelineClip clip, double deltaSeconds, {required bool trimLeft}) {
+    if (_playing) _pausePlayback();
+    setState(() {
+      if (trimLeft) {
+        final minStart = math.max(0.0, clip.start - clip.inPoint).toDouble();
+        final maxStart = math.max(clip.start, clip.end - 0.4).toDouble();
+        final nextStart = (clip.start + deltaSeconds)
+            .clamp(minStart, maxStart)
+            .toDouble();
+        final appliedDelta = nextStart - clip.start;
+        clip.start = nextStart;
+        clip.inPoint = math.max(0.0, clip.inPoint + appliedDelta).toDouble();
+      } else {
+        clip.end = math.max(clip.start + 0.4, clip.end + deltaSeconds).toDouble();
+      }
+    });
+  }
+
+  Widget _trimHandle(TimelineClip clip, double height, {required bool trimLeft}) {
+    return Positioned(
+      left: trimLeft ? 0.0 : null,
+      right: trimLeft ? null : 0.0,
+      top: 0.0,
+      bottom: 0.0,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragUpdate: (details) => _trimClip(
+          clip,
+          details.delta.dx / _pxPerSec,
+          trimLeft: trimLeft,
+        ),
+        onHorizontalDragEnd: (_) => _saveProject(),
+        child: SizedBox(
+          width: 14,
+          height: height,
+          child: Center(
+            child: Container(
+              width: 4,
+              height: height * 0.72,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(3),
+                boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 3)],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -2046,45 +2305,57 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
             final thumbs = _thumbCache[c.mediaUri] ?? const [];
             return Row(
               children: [
-                GestureDetector(
-                  onTap: () => setState(() {
-                    _selectedClipId = c.id;
-                    _applyToAdjLayer = false;
-                  }),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Container(
-                      width: w,
-                      height: 48,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1D2436),
-                        border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: thumbs.isNotEmpty
-                          ? Row(
-                              children: List.generate(
-                                  (w / 48).ceil().clamp(1, 16).toInt(), (ti) {
-                                final path = thumbs[ti % thumbs.length];
-                                return Expanded(
-                                  child: Image.file(
-                                    File(path),
-                                    height: 48,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, __, ___) => Container(color: const Color(0xFF1F2638)),
-                                  ),
-                                );
-                              }),
-                            )
-                          : Center(
-                              child: Text(
-                                c.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
-                              ),
+                SizedBox(
+                  width: w,
+                  height: 48,
+                  child: Stack(
+                    children: [
+                      GestureDetector(
+                        onTap: () => setState(() {
+                          _selectedClipId = c.id;
+                          _applyToAdjLayer = false;
+                        }),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            width: w,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1D2436),
+                              border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
+                              borderRadius: BorderRadius.circular(8),
                             ),
-                    ),
+                            child: thumbs.isNotEmpty
+                                ? Row(
+                                    children: List.generate(
+                                        (w / 48).ceil().clamp(1, 16).toInt(), (ti) {
+                                      final path = thumbs[ti % thumbs.length];
+                                      return Expanded(
+                                        child: Image.file(
+                                          File(path),
+                                          height: 48,
+                                          fit: BoxFit.cover,
+                                          errorBuilder: (_, __, ___) => Container(color: const Color(0xFF1F2638)),
+                                        ),
+                                      );
+                                    }),
+                                  )
+                                : Center(
+                                    child: Text(
+                                      c.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                          ),
+                        ),
+                      ),
+                      if (sel) ...[
+                        _trimHandle(c, 48, trimLeft: true),
+                        _trimHandle(c, 48, trimLeft: false),
+                      ],
+                    ],
                   ),
                 ),
                 if (i < clips.length - 1)
@@ -2129,35 +2400,46 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
         children: clips.map((c) {
           final sel = c.id == _selectedClipId;
           final w = math.max(52.0, (c.end - c.start) * _pxPerSec).toDouble();
-          return GestureDetector(
-            onTap: () => setState(() {
-              _selectedClipId = c.id;
-              if (c.trackType == 'adj') _applyToAdjLayer = true;
-            }),
-            child: Container(
-              width: w,
-              height: 26,
-              margin: const EdgeInsets.only(right: 4),
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              decoration: BoxDecoration(
-                color: color.withOpacity(0.32),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
-              ),
-              child: Row(
-                children: [
-                  if (isAudio) const Icon(Icons.graphic_eq, size: 12, color: Colors.white70),
-                  if (isAudio) const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      c.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
+          return SizedBox(
+            width: w + 4.0,
+            height: 26,
+            child: Stack(
+              children: [
+                GestureDetector(
+                  onTap: () => setState(() {
+                    _selectedClipId = c.id;
+                    if (c.trackType == 'adj') _applyToAdjLayer = true;
+                  }),
+                  child: Container(
+                    width: w,
+                    height: 26,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(
+                      color: color.withOpacity(0.32),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
+                    ),
+                    child: Row(
+                      children: [
+                        if (isAudio) const Icon(Icons.graphic_eq, size: 12, color: Colors.white70),
+                        if (isAudio) const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            c.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
+                ),
+                if (sel) ...[
+                  _trimHandle(c, 26, trimLeft: true),
+                  _trimHandle(c, 26, trimLeft: false),
                 ],
-              ),
+              ],
             ),
           );
         }).toList(),
