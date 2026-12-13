@@ -130,9 +130,79 @@ jobs:
           PY
           mkdir -p android/app/src/main/res/xml
           cp ../android_override/file_paths.xml android/app/src/main/res/xml/file_paths.xml
-          mkdir -p android/app/src/main/kotlin/com/executor/studio
-          cp ../android_override/MainActivity.kt android/app/src/main/kotlin/com/executor/studio/MainActivity.kt
-          cp ../android_override/VideoExporter.kt android/app/src/main/kotlin/com/executor/studio/VideoExporter.kt
+          python3 - << 'PY'
+          from pathlib import Path
+          import re
+
+          source_root = Path("android/app/src/main")
+          generated_activities = list(source_root.rglob("MainActivity.kt"))
+          if len(generated_activities) != 1:
+              raise RuntimeError(
+                  f"Expected one generated MainActivity.kt, found {generated_activities}"
+              )
+          package_match = re.search(
+              r"(?m)^package\s+([A-Za-z_][\w.]*)",
+              generated_activities[0].read_text(),
+          )
+          if not package_match:
+              raise RuntimeError("Generated MainActivity.kt has no package declaration")
+          package_name = package_match.group(1)
+
+          gradle_files = [
+              path
+              for path in (
+                  Path("android/app/build.gradle"),
+                  Path("android/app/build.gradle.kts"),
+              )
+              if path.exists()
+          ]
+          if len(gradle_files) != 1:
+              raise RuntimeError(f"Expected one Android app Gradle file, found {gradle_files}")
+          gradle_text = gradle_files[0].read_text()
+          namespace_match = re.search(r"""(?m)^\s*namespace\s*(?:=\s*)?["']([^"']+)["']""", gradle_text)
+          manifest_text = (source_root / "AndroidManifest.xml").read_text()
+          manifest_match = re.search(
+              r"""<manifest\b[^>]*\bpackage\s*=\s*["']([^"']+)["']""",
+              manifest_text,
+          )
+          declared_packages = [
+              match.group(1)
+              for match in (namespace_match, manifest_match)
+              if match
+          ]
+          if any(declared_package != package_name for declared_package in declared_packages):
+              raise RuntimeError(
+                  f"Generated activity package {package_name} does not match "
+                  f"Android package declarations {declared_packages}"
+              )
+
+          package_dir = source_root / "kotlin" / package_name.replace(".", "/")
+          package_dir.mkdir(parents=True, exist_ok=True)
+          for stale_file in source_root.rglob("MainActivity.kt"):
+              stale_file.unlink()
+          for stale_file in source_root.rglob("VideoExporter.kt"):
+              stale_file.unlink()
+
+          for source_name in ("MainActivity.kt", "VideoExporter.kt"):
+              source = Path("../android_override") / source_name
+              content = source.read_text()
+              content, replacements = re.subn(
+                  r"(?m)^package\s+[A-Za-z_][\w.]*",
+                  f"package {package_name}",
+                  content,
+                  count=1,
+              )
+              if replacements != 1:
+                  raise RuntimeError(f"{source_name} has no package declaration")
+              (package_dir / source_name).write_text(content)
+
+          installed_activities = list(source_root.rglob("MainActivity.kt"))
+          if installed_activities != [package_dir / "MainActivity.kt"]:
+              raise RuntimeError(
+                  f"Expected one installed MainActivity.kt at {package_dir}, "
+                  f"found {installed_activities}"
+              )
+          PY
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cmake -S ../engine_cpp -B ../build_android \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/26.3.11579264/build/cmake/android.toolchain.cmake \
