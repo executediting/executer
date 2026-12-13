@@ -1,0 +1,63 @@
+name: Build Executor Studio v2 (Android APK & Windows EXE)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+      - name: Install Android NDK & CMake
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+      - name: Initialize Flutter Android Platform & Build C++ Engine
+        working-directory: app_flutter
+        run: |
+          flutter create --platforms=android --org com.executor.studio .
+          flutter pub get
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cmake -S ../engine_cpp -B ../build_android \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/26.3.11579264/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release
+          cmake --build ../build_android --parallel
+          cp ../build_android/libexecutor_engine.so android/app/src/main/jniLibs/arm64-v8a/
+          flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExecutorStudioV2-Android-APK
+          path: app_flutter/build/app/outputs/flutter-apk/app-release.apk
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+      - name: Initialize Flutter Windows & Build C++ Engine
+        shell: pwsh
+        working-directory: app_flutter
+        run: |
+          flutter create --platforms=windows .
+          flutter pub get
+          cmake -S ../engine_cpp -B ../build_win -DCMAKE_BUILD_TYPE=Release
+          cmake --build ../build_win --config Release
+          flutter build windows --release
+          Copy-Item "../build_win/Release/executor_engine.dll" "build/windows/x64/runner/Release/" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExecutorStudioV2-Windows-x64
+          path: app_flutter/build/windows/x64/runner/Release/
