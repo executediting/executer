@@ -621,12 +621,24 @@ internal class VideoExporter(
                     continue
                 }
                 if (!inputDone) queueInput(codec)
-                if (outputDone) return currentTimeUs != Long.MIN_VALUE
+                if (outputDone) {
+                    if (currentTimeUs == Long.MIN_VALUE && decodedFrameCount() == 0L) {
+                        activateBitmapFallback(boundedTargetUs)
+                        return bitmapFrame != null
+                    }
+                    return currentTimeUs != Long.MIN_VALUE
+                }
                 val info = MediaCodec.BufferInfo()
                 val index = codec.dequeueOutputBuffer(info, 10_000)
                 when {
                     index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (inputDone && outputDone) return currentTimeUs != Long.MIN_VALUE
+                        if (inputDone && outputDone) {
+                            if (currentTimeUs == Long.MIN_VALUE && decodedFrameCount() == 0L) {
+                                activateBitmapFallback(boundedTargetUs)
+                                return bitmapFrame != null
+                            }
+                            return currentTimeUs != Long.MIN_VALUE
+                        }
                         if (currentTimeUs == Long.MIN_VALUE && decodedFrameCount() == 0L &&
                             System.nanoTime() >= firstFrameDeadlineNs
                         ) {
