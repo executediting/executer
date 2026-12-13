@@ -197,7 +197,7 @@ class _LiveClipAnimCardState extends State<LiveClipAnimCard> with SingleTickerPr
                       }
                       return Center(
                         child: Opacity(
-                          opacity: opacity.clamp(0.1, 1.0),
+                          opacity: opacity.clamp(0.1, 1.0).toDouble(),
                           child: Transform.translate(
                             offset: Offset(dx, dy),
                             child: Transform.rotate(
@@ -301,7 +301,7 @@ class _LiveTextAnimCardState extends State<LiveTextAnimCard> with SingleTickerPr
                         : 1.0;
                     final dy = n.contains('up') || n.contains('rise') ? (1.0 - t) * 10 : 0.0;
                     final dx = n.contains('shake') || n.contains('glitch') ? math.sin(t * 20) * 3 : 0.0;
-                    final txt = n.contains('type') ? 'TEXT'.substring(0, (1 + (t * 4).floor()).clamp(1, 4)) : 'TEXT';
+                    final txt = n.contains('type') ? 'TEXT'.substring(0, (1 + (t * 4).floor()).clamp(1, 4).toInt()) : 'TEXT';
                     return Center(
                       child: Transform.translate(
                         offset: Offset(dx, dy),

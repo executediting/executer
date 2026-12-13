@@ -1,0 +1,50 @@
+import 'dart:io';
+import 'package:flutter/services.dart';
+
+class NativeMedia {
+  static const MethodChannel _ch = MethodChannel('executer_pro/media');
+
+  /// Extracts [count] JPEG thumbnail file paths for a video file using Android MediaMetadataRetriever.
+  static Future<List<String>> extractThumbnails({
+    required String videoPath,
+    required String outDir,
+    int count = 8,
+  }) async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final res = await _ch.invokeMethod<List<dynamic>>('extractThumbnails', {
+        'videoPath': videoPath,
+        'outDir': outDir,
+        'count': count,
+      });
+      return res?.map((e) => e.toString()).toList() ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Plays an audible preview for any Music or SFX item (or uploaded local file).
+  static Future<void> previewAudio({
+    required String id,
+    required bool isSfx,
+    required String category,
+    String? filePath,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod('previewAudio', {
+        'id': id,
+        'isSfx': isSfx,
+        'category': category,
+        'filePath': filePath ?? '',
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> stopAudio() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod('stopAudio');
+    } catch (_) {}
+  }
+}

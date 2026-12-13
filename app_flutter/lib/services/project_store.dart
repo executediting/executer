@@ -17,7 +17,7 @@ class ProjectStore {
   }
 
   Future<void> init() async {
-    _rootPath = (await _rootDir()).path;
+    await _rootDir();
   }
 
   Future<Directory> _rootDir() async {
@@ -38,8 +38,7 @@ class ProjectStore {
   Future<List<WorkspaceLayout>> loadLayouts() => _layoutStore.loadAll();
 
   Future<void> saveLayout(WorkspaceLayout layout) async {
-    final builtInIds =
-        WorkspaceLayout.defaults().map((item) => item.id).toSet();
+    final builtInIds = WorkspaceLayout.defaults().map((item) => item.id).toSet();
     final layouts = (await _layoutStore.loadAll())
         .where((item) => !builtInIds.contains(item.id))
         .toList();

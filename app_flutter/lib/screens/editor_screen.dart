@@ -1,8 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
 import '../data/animations_catalog.dart';
 import '../data/audio_catalog.dart';
 import '../data/text_catalog.dart';
@@ -10,6 +15,7 @@ import '../data/transitions_catalog.dart';
 import '../models/project_model.dart';
 import '../models/workspace_layout.dart';
 import '../services/engine_ffi.dart';
+import '../services/native_media.dart';
 import '../services/project_store.dart';
 import '../widgets/preview_cards.dart';
 
@@ -40,14 +46,20 @@ class _EditorScreenState extends State<EditorScreen> {
   bool _fullscreenPreview = false;
 
   String? _selectedClipId;
-  bool _applyToAdjLayer = false; // Toggle: Direct Clip vs + Adjustment Layer
+  bool _applyToAdjLayer = false;
 
-  // Bottom dock active sheet on Phone ('none', 'edit', 'audio', 'text', 'animation', 'transitions', 'ratio', 'luts', 'ai')
+  // Real Video Player + Filmstrip Cache
+  VideoPlayerController? _vp;
+  String? _vpMediaPath;
+  final Map<String, List<String>> _thumbCache = {};
+  final ScrollController _tlScroll = ScrollController();
+  bool _syncingScroll = false;
+
+  // Bottom dock active sheet on Phone
   String _mobileSheet = 'none';
-  // Left panel tab on Desktop
   int _desktopLeftTab = 0;
 
-  // Undo / Redo stacks (JSON snapshots of clips)
+  // Undo / Redo stacks
   final List<List<Map<String, dynamic>>> _undoStack = [];
   final List<List<Map<String, dynamic>>> _redoStack = [];
 
@@ -57,11 +69,17 @@ class _EditorScreenState extends State<EditorScreen> {
   String _animCategory = 'All';
   bool _audioIsSfx = false;
   String _audioCategory = 'All';
-  String _audioQuery = '';
-  int _textTab = 0; // 0: Fonts(103), 1: Styles(105), 2: Animations(105)
+  String? _previewingAudioId;
+  int _textTab = 0;
   String _fontCategory = 'All';
   String _styleCategory = 'All';
   String _textAnimPhase = 'In';
+
+  // Old-app 2-step Gemini AI Studio state
+  String _aiVideoType = 'Talking Head / Reel';
+  bool _aiBrollSplit = true;
+  final TextEditingController _aiScriptCtrl = TextEditingController();
+  final TextEditingController _aiJsonCtrl = TextEditingController();
 
   final List<PluginItem> _plugins = [
     const PluginItem(id: 'lut_1', name: 'Teal & Orange Cinema', kind: PluginKind.cubeLut, path: 'builtin://teal_orange.cube'),
@@ -70,6 +88,8 @@ class _EditorScreenState extends State<EditorScreen> {
     const PluginItem(id: 'ofx_1', name: 'OpenFX Colorist (Desktop)', kind: PluginKind.ofxDesktop, path: 'desktop://ofx', desktopOnly: true),
     const PluginItem(id: 'vst_1', name: 'VST3 Voice Limiter (Desktop)', kind: PluginKind.vst3Desktop, path: 'desktop://vst3', desktopOnly: true),
   ];
+
+  static const double _pxPerSec = 36.0;
 
   bool get _isDesktop =>
       (widget.hardware?.isDesktop ?? false) || MediaQuery.of(context).size.width >= 900;
@@ -84,15 +104,21 @@ class _EditorScreenState extends State<EditorScreen> {
     if (_proj.clips.isNotEmpty) {
       _selectedClipId = _proj.clips.first.id;
     }
-    EngineFfi.instance.openProject(
-      _proj.id,
-      '${widget.store.rootPath}/projects/${_proj.id}/project.json',
-    );
+    EngineFfi.instance.openProject(_proj.id, '${widget.store.rootPath}/${_proj.id}.json');
+    _tlScroll.addListener(_onTimelineScroll);
+    _syncVideoPlayerToPlayhead();
+    _extractAllThumbnails();
   }
 
   @override
   void dispose() {
     _playTimer?.cancel();
+    _vp?.dispose();
+    _tlScroll.removeListener(_onTimelineScroll);
+    _tlScroll.dispose();
+    _aiScriptCtrl.dispose();
+    _aiJsonCtrl.dispose();
+    NativeMedia.stopAudio();
     super.dispose();
   }
 
@@ -102,6 +128,125 @@ class _EditorScreenState extends State<EditorScreen> {
     setState(() {
       _layouts = [...WorkspaceLayout.builtInPresets(), ...saved];
     });
+  }
+
+  void _onTimelineScroll() {
+    if (_syncingScroll || _playing) return;
+    final total = math.max(10.0, _proj.durationSec);
+    final t = (_tlScroll.offset / _pxPerSec).clamp(0.0, total).toDouble();
+    if ((t - _playhead).abs() > 0.01) {
+      setState(() => _playhead = t);
+      _seekVideoPlayer(t);
+    }
+  }
+
+  void _scrollTimelineTo(double t) {
+    if (!_tlScroll.hasClients) return;
+    _syncingScroll = true;
+    final target =
+        (t * _pxPerSec).clamp(0.0, _tlScroll.position.maxScrollExtent).toDouble();
+    _tlScroll.jumpTo(target);
+    _syncingScroll = false;
+  }
+
+  Future<void> _extractAllThumbnails() async {
+    if (!Platform.isAndroid) return;
+    final tmp = await getTemporaryDirectory();
+    final thumbDir = '${tmp.path}/executer_thumbs';
+    for (final c in _proj.clips) {
+      if ((c.trackType == 'aroll' || c.trackType == 'broll') &&
+          c.mediaUri.isNotEmpty &&
+          !c.mediaUri.startsWith('ai://') &&
+          !_thumbCache.containsKey(c.mediaUri)) {
+        final frames = await NativeMedia.extractThumbnails(
+          videoPath: c.mediaUri,
+          outDir: thumbDir,
+          count: 8,
+        );
+        if (frames.isNotEmpty && mounted) {
+          setState(() => _thumbCache[c.mediaUri] = frames);
+        }
+      }
+    }
+  }
+
+  Future<void> _syncVideoPlayerToPlayhead() async {
+    if (!Platform.isAndroid) return;
+    final arolls = _proj.clips.where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead <= c.end).toList();
+    final active = arolls.isNotEmpty
+        ? arolls.first
+        : _proj.clips.where((c) => c.trackType == 'aroll').firstOrNull;
+    if (active == null || active.mediaUri.isEmpty || !File(active.mediaUri).existsSync()) return;
+
+    if (_vpMediaPath != active.mediaUri) {
+      final old = _vp;
+      _vpMediaPath = active.mediaUri;
+      final ctrl = VideoPlayerController.file(File(active.mediaUri));
+      _vp = ctrl;
+      await old?.dispose();
+      try {
+        await ctrl.initialize();
+        if (!mounted) return;
+        // Update clip duration if it was still default 10.0s on a longer/shorter real video
+        final realDur = ctrl.value.duration.inMilliseconds / 1000.0;
+        if (realDur > 0.5 && (active.end - active.start - 10.0).abs() < 0.01 && _proj.clips.length == 1) {
+          active.end = active.start + realDur;
+          _saveProject();
+        }
+        await _seekVideoPlayer(_playhead);
+        setState(() {});
+      } catch (_) {}
+    } else {
+      await _seekVideoPlayer(_playhead);
+    }
+  }
+
+  Future<void> _seekVideoPlayer(double t) async {
+    final ctrl = _vp;
+    if (ctrl == null || !ctrl.value.isInitialized) return;
+    final active = _proj.clips.where((c) => c.trackType == 'aroll' && t >= c.start && t <= c.end).firstOrNull;
+    final localSec = active != null ? (active.inPoint + (t - active.start)) : t;
+    final ms = (localSec * 1000)
+        .round()
+        .clamp(0, ctrl.value.duration.inMilliseconds)
+        .toInt();
+    await ctrl.seekTo(Duration(milliseconds: ms));
+    await ctrl.setVolume((active?.muted ?? false)
+        ? 0.0
+        : (active?.volume ?? 1.0).clamp(0.0, 1.0).toDouble());
+  }
+
+  void _stepFrame(int deltaFrames) {
+    if (_playing) _togglePlay();
+    final step = 1.0 / math.max(24, _proj.exportFps);
+    final total = math.max(10.0, _proj.durationSec);
+    final next = (_playhead + deltaFrames * step).clamp(0.0, total).toDouble();
+    setState(() => _playhead = next);
+    _scrollTimelineTo(next);
+    _seekVideoPlayer(next);
+  }
+
+  void _togglePlay() {
+    if (_playing) {
+      _playTimer?.cancel();
+      _vp?.pause();
+      setState(() => _playing = false);
+    } else {
+      final total = math.max(10.0, _proj.durationSec);
+      _vp?.play();
+      setState(() => _playing = true);
+      _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
+        if (!mounted) return;
+        setState(() {
+          _playhead += 0.033;
+          if (_playhead >= total) {
+            _playhead = 0.0;
+            _seekVideoPlayer(0.0);
+          }
+        });
+        _scrollTimelineTo(_playhead);
+      });
+    }
   }
 
   void _pushUndo() {
@@ -147,7 +292,8 @@ class _EditorScreenState extends State<EditorScreen> {
     if (_applyToAdjLayer) {
       final existingAdj = _proj.clips.where((c) => c.trackType == 'adj' && _playhead >= c.start && _playhead <= c.end).toList();
       if (existingAdj.isNotEmpty) return existingAdj.first;
-      final dur = math.max(5.0, _proj.durationSec > 0 ? _proj.durationSec : 10.0);
+      final dur =
+          math.max(5.0, _proj.durationSec > 0 ? _proj.durationSec : 10.0).toDouble();
       final adj = TimelineClip(
         id: 'adj_${DateTime.now().microsecondsSinceEpoch}',
         trackType: 'adj',
@@ -179,23 +325,6 @@ class _EditorScreenState extends State<EditorScreen> {
     return fallback;
   }
 
-  void _togglePlay() {
-    if (_playing) {
-      _playTimer?.cancel();
-      setState(() => _playing = false);
-    } else {
-      final total = math.max(10.0, _proj.durationSec);
-      setState(() => _playing = true);
-      _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
-        if (!mounted) return;
-        setState(() {
-          _playhead += 0.033;
-          if (_playhead >= total) _playhead = 0.0;
-        });
-      });
-    }
-  }
-
   Future<void> _importMedia(String trackType) async {
     final res = await FilePicker.platform.pickFiles(
       type: trackType == 'bgm' || trackType == 'sfx' ? FileType.audio : FileType.video,
@@ -221,12 +350,14 @@ class _EditorScreenState extends State<EditorScreen> {
     }
     setState(() {});
     await _saveProject();
+    _syncVideoPlayerToPlayhead();
+    _extractAllThumbnails();
   }
 
   void _splitAtPlayhead() {
     final target = _selectedClip;
     if (target == null) return;
-    if (_playhead <= target.start + 0.2 || _playhead >= target.end - 0.2) return;
+    if (_playhead <= target.start + 0.15 || _playhead >= target.end - 0.15) return;
     _pushUndo();
     final origEnd = target.end;
     target.end = _playhead;
@@ -285,6 +416,108 @@ class _EditorScreenState extends State<EditorScreen> {
       _selectedClipId = clip.id;
     });
     _saveProject();
+  }
+
+  Future<void> _toggleAudioPreview(AudioLibraryItem item) async {
+    if (_previewingAudioId == item.id) {
+      await NativeMedia.stopAudio();
+      setState(() => _previewingAudioId = null);
+    } else {
+      setState(() => _previewingAudioId = item.id);
+      await NativeMedia.previewAudio(
+        id: item.id,
+        isSfx: item.isSfx,
+        category: item.category,
+      );
+    }
+  }
+
+  // ==================== OLD APP 2-STEP GEMINI AI WORKFLOW ====================
+  void _copyGeminiMasterPrompt() {
+    final dur = math.max(10.0, _proj.durationSec).toStringAsFixed(1);
+    final script = _aiScriptCtrl.text.trim();
+    final prompt = '''You are an expert video editor for Executer Pro (${_proj.aspectRatio}, ${dur}s, $_aiVideoType).
+${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
+{
+  "cuts": [{"start": 0.0, "end": 4.5, "keep": true}],
+  "brolls": [{"start": 2.0, "end": 5.0, "layout": "${_aiBrollSplit ? 'split-left' : 'pip'}", "transition": "zoom_in", "prompt": "visual description"}],
+  "captions": [{"start": 0.5, "end": 2.5, "text": "Opening hook"}],
+  "bgmDucking": true
+}''';
+    Clipboard.setData(ClipboardData(text: prompt));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Gemini Master Prompt copied! Paste it in Gemini app with your video.')),
+    );
+  }
+
+  void _copyContinuePrompt() {
+    final lastEnd = _proj.durationSec.toStringAsFixed(1);
+    Clipboard.setData(ClipboardData(text: 'Continue the JSON recipe from $lastEnd seconds onward in the exact same JSON format.'));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Continue prompt copied!')),
+    );
+  }
+
+  void _copyBrollListFromJson() {
+    final raw = _aiJsonCtrl.text.trim();
+    if (raw.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Paste Gemini JSON first.')));
+      return;
+    }
+    Clipboard.setData(ClipboardData(text: raw));
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('B-Roll list / JSON copied!')));
+  }
+
+  void _applyGeminiBlueprint() {
+    final raw = _aiJsonCtrl.text.trim();
+    if (raw.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Paste Gemini JSON recipe first.')));
+      return;
+    }
+    try {
+      final clean = raw.replaceAll('```json', '').replaceAll('```', '').trim();
+      final decoded = jsonDecode(clean) as Map<String, dynamic>;
+      _pushUndo();
+      final brolls = (decoded['brolls'] as List?) ?? [];
+      for (int i = 0; i < brolls.length; i++) {
+        final b = Map<String, dynamic>.from(brolls[i] as Map);
+        _proj.clips.add(TimelineClip(
+          id: 'ai_br_${DateTime.now().microsecondsSinceEpoch}_$i',
+          trackType: 'broll',
+          mediaUri: 'ai://broll_${i + 1}',
+          label: (b['prompt'] as String?) ?? 'AI B-Roll ${i + 1}',
+          start: (b['start'] as num?)?.toDouble() ?? (i * 3.0),
+          end: (b['end'] as num?)?.toDouble() ?? (i * 3.0 + 3.0),
+          layout: (b['layout'] as String?) ?? 'pip',
+          transition: (b['transition'] as String?) ?? 'zoom_in',
+          origin: ClipOrigin.ai,
+        ));
+      }
+      final caps = (decoded['captions'] as List?) ?? [];
+      for (int i = 0; i < caps.length; i++) {
+        final cap = Map<String, dynamic>.from(caps[i] as Map);
+        final txt = (cap['text'] as String?) ?? 'Caption';
+        _proj.clips.add(TimelineClip(
+          id: 'ai_cap_${DateTime.now().microsecondsSinceEpoch}_$i',
+          trackType: 'text',
+          mediaUri: 'text://ai',
+          label: txt,
+          textContent: txt,
+          start: (cap['start'] as num?)?.toDouble() ?? (i * 2.0),
+          end: (cap['end'] as num?)?.toDouble() ?? (i * 2.0 + 2.0),
+          origin: ClipOrigin.ai,
+        ));
+      }
+      setState(() {});
+      _saveProject();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Applied ${brolls.length} B-Rolls & ${caps.length} Captions to Unified Timeline!')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Invalid JSON format: $e')),
+      );
+    }
   }
 
   Future<void> _importPluginFile() async {
@@ -462,7 +695,7 @@ class _EditorScreenState extends State<EditorScreen> {
     }
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0D0F14),
+      backgroundColor: const Color(0xFF0B0D12),
       appBar: _isDesktop ? _buildDesktopHeader() : _buildMobileHeader(),
       body: SafeArea(
         child: _isDesktop ? _buildDesktopWorkspace() : _buildMobileCapCutLayout(),
@@ -472,8 +705,9 @@ class _EditorScreenState extends State<EditorScreen> {
 
   PreferredSizeWidget _buildMobileHeader() {
     return AppBar(
-      backgroundColor: const Color(0xFF0D0F14),
+      backgroundColor: const Color(0xFF0B0D12),
       elevation: 0,
+      toolbarHeight: 48,
       titleSpacing: 0,
       title: Row(
         children: [
@@ -482,16 +716,16 @@ class _EditorScreenState extends State<EditorScreen> {
               _proj.title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
             ),
           ),
           const SizedBox(width: 8),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
             decoration: BoxDecoration(
-              color: const Color(0xFF1A1E29),
+              color: const Color(0xFF171B26),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF2B3142)),
+              border: Border.all(color: const Color(0xFF282E40)),
             ),
             child: Text(
               '${_proj.aspectRatio} • ${VideoProject.resLabel(_proj.exportResolution)}',
@@ -510,7 +744,7 @@ class _EditorScreenState extends State<EditorScreen> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
             ),
             onPressed: _openExportDialog,
-            child: const Text('Export', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+            child: const Text('Export', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
           ),
         ),
       ],
@@ -579,69 +813,76 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
-  // ==================== CLEAN UNOBSTRUCTED PREVIEW + CONTROL BAR ====================
+  // ==================== REAL FULL-BLEED VIDEO PREVIEW ====================
   Widget _buildPreviewCanvas() {
     final activeClips = _proj.clips.where((c) => _playhead >= c.start && _playhead <= c.end).toList();
     final aroll = activeClips.where((c) => c.trackType == 'aroll').toList();
     final adj = activeClips.where((c) => c.trackType == 'adj').toList();
     final texts = activeClips.where((c) => c.trackType == 'text').toList();
+    final ctrl = _vp;
 
     return Container(
       width: double.infinity,
-      color: const Color(0xFF090A0E),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      color: Colors.black,
       child: Center(
         child: AspectRatio(
           aspectRatio: _aspectValue(_proj.aspectRatio),
           child: Container(
-            decoration: BoxDecoration(
-              color: const Color(0xFF141822),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF232838)),
-            ),
+            color: const Color(0xFF10131C),
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        aroll.isEmpty ? Icons.movie_creation_outlined : Icons.smart_display_rounded,
-                        size: 38,
-                        color: aroll.isEmpty ? Colors.white24 : const Color(0xFF7C5CFF),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        aroll.isEmpty ? 'Tap + to add video (${_proj.aspectRatio})' : aroll.first.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12, color: Colors.white70, fontWeight: FontWeight.w600),
-                      ),
-                      if (adj.isNotEmpty)
-                        Container(
-                          margin: const EdgeInsets.only(top: 4),
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFD97706).withOpacity(0.25),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: const Color(0xFFF59E0B)),
-                          ),
-                          child: Text(
-                            'ADJ: ${adj.first.lutPath.isNotEmpty ? adj.first.lutPath.split('/').last : adj.first.inAnimation}',
-                            style: const TextStyle(fontSize: 10, color: Color(0xFFFCD34D)),
-                          ),
+                if (ctrl != null && ctrl.value.isInitialized)
+                  FittedBox(
+                    fit: BoxFit.cover,
+                    clipBehavior: Clip.hardEdge,
+                    child: SizedBox(
+                      width: ctrl.value.size.width,
+                      height: ctrl.value.size.height,
+                      child: VideoPlayer(ctrl),
+                    ),
+                  )
+                else
+                  Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          aroll.isEmpty ? Icons.add_to_photos_outlined : Icons.movie_outlined,
+                          size: 36,
+                          color: Colors.white30,
                         ),
-                    ],
+                        const SizedBox(height: 6),
+                        Text(
+                          aroll.isEmpty ? 'Tap + on timeline to add video' : aroll.first.label,
+                          style: const TextStyle(fontSize: 12, color: Colors.white54),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
+                if (adj.isNotEmpty)
+                  Positioned(
+                    top: 6,
+                    left: 6,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFD97706).withOpacity(0.85),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        'ADJ: ${adj.first.lutPath.isNotEmpty ? adj.first.lutPath.split('/').last : adj.first.inAnimation}',
+                        style: const TextStyle(fontSize: 9, color: Colors.white, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
                 if (texts.isNotEmpty)
                   Align(
-                    alignment: const Alignment(0, 0.72),
+                    alignment: const Alignment(0, 0.78),
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
-                        color: Colors.black54,
+                        color: Colors.black65,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
@@ -658,77 +899,89 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
-  /// Control Bar strictly BELOW preview (zero overlay icons on video!)
+  /// Control Bar strictly BELOW preview with Frame Step (-1f / +1f)
   Widget _buildTransportBar() {
-    final total = math.max(10.0, _proj.durationSec);
+    final total = math.max(10.0, _proj.durationSec).toDouble();
     final sel = _selectedClip;
     return Container(
-      height: 44,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      height: 42,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: const BoxDecoration(
         color: Color(0xFF10131A),
         border: Border(
-          top: BorderSide(color: Color(0xFF1F2433)),
-          bottom: BorderSide(color: Color(0xFF1F2433)),
+          top: BorderSide(color: Color(0xFF1D2230)),
+          bottom: BorderSide(color: Color(0xFF1D2230)),
         ),
       ),
       child: Row(
         children: [
           Text(
             '${_fmtTime(_playhead)} / ${_fmtTime(total)}',
-            style: const TextStyle(fontSize: 12, color: Colors.white70, fontFeatures: [FontFeature.tabularFigures()]),
+            style: const TextStyle(fontSize: 11, color: Colors.white70, fontFeatures: [FontFeature.tabularFigures()]),
           ),
           const Spacer(),
           IconButton(
+            tooltip: 'Previous Frame (-1f)',
+            icon: const Icon(Icons.skip_previous_rounded, color: Colors.white, size: 20),
+            onPressed: () => _stepFrame(-1),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
+          ),
+          IconButton(
+            tooltip: _playing ? 'Pause' : 'Play',
             icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white, size: 26),
             onPressed: _togglePlay,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 36),
+          ),
+          IconButton(
+            tooltip: 'Next Frame (+1f)',
+            icon: const Icon(Icons.skip_next_rounded, color: Colors.white, size: 20),
+            onPressed: () => _stepFrame(1),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
           ),
           const Spacer(),
           IconButton(
             tooltip: 'Undo',
-            icon: Icon(Icons.undo_rounded, size: 20, color: _undoStack.isEmpty ? Colors.white24 : Colors.white),
+            icon: Icon(Icons.undo_rounded, size: 19, color: _undoStack.isEmpty ? Colors.white24 : Colors.white),
             onPressed: _undoStack.isEmpty ? null : _undo,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
           ),
           IconButton(
             tooltip: 'Redo',
-            icon: Icon(Icons.redo_rounded, size: 20, color: _redoStack.isEmpty ? Colors.white24 : Colors.white),
+            icon: Icon(Icons.redo_rounded, size: 19, color: _redoStack.isEmpty ? Colors.white24 : Colors.white),
             onPressed: _redoStack.isEmpty ? null : _redo,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
           ),
           IconButton(
             tooltip: 'Split',
-            icon: const Icon(Icons.content_cut_rounded, size: 19, color: Colors.white70),
+            icon: const Icon(Icons.content_cut_rounded, size: 18, color: Colors.white70),
             onPressed: _splitAtPlayhead,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
           ),
           IconButton(
             tooltip: 'Mute Clip',
-            icon: Icon(
-              (sel?.muted ?? false) ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-              size: 19,
-              color: Colors.white70,
-            ),
+            icon: Icon((sel?.muted ?? false) ? Icons.volume_off_rounded : Icons.volume_up_rounded, size: 18, color: Colors.white70),
             onPressed: sel == null
                 ? null
                 : () {
                     setState(() => sel.muted = !sel.muted);
+                    _seekVideoPlayer(_playhead);
                     _saveProject();
                   },
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
           ),
           IconButton(
             tooltip: 'Fullscreen',
-            icon: Icon(_fullscreenPreview ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, size: 21, color: Colors.white),
+            icon: Icon(_fullscreenPreview ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, size: 20, color: Colors.white),
             onPressed: () => setState(() => _fullscreenPreview = !_fullscreenPreview),
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
           ),
         ],
       ),
@@ -737,12 +990,17 @@ class _EditorScreenState extends State<EditorScreen> {
 
   // ==================== MOBILE CAPCUT LAYOUT ====================
   Widget _buildMobileCapCutLayout() {
+    final sheetOpen = _mobileSheet != 'none';
+    final compactSheet = _mobileSheet == 'animation' ||
+        _mobileSheet == 'transitions' ||
+        _mobileSheet == 'ratio' ||
+        _mobileSheet == 'edit';
     return Column(
       children: [
-        Expanded(flex: _mobileSheet == 'none' ? 44 : 34, child: _buildPreviewCanvas()),
+        Expanded(flex: sheetOpen ? 36 : 46, child: _buildPreviewCanvas()),
         _buildTransportBar(),
-        Expanded(flex: _mobileSheet == 'none' ? 44 : 28, child: _buildTimeline()),
-        if (_mobileSheet != 'none') _buildMobileToolSheet(),
+        Expanded(flex: sheetOpen ? 26 : 42, child: _buildCapCutTimeline()),
+        if (sheetOpen) _buildMobileToolSheet(compactSheet ? 168 : 225),
         _buildMobileBottomDock(),
       ],
     );
@@ -750,18 +1008,19 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Widget _buildMobileBottomDock() {
     final items = [
-      ('edit', Icons.tune_rounded, 'Edit'),
+      ('edit', Icons.content_cut_rounded, 'Edit'),
       ('audio', Icons.music_note_rounded, 'Audio'),
       ('text', Icons.text_fields_rounded, 'Text'),
       ('overlay', Icons.layers_rounded, 'Overlay'),
+      ('effects', Icons.auto_fix_high_rounded, 'Effects'),
       ('animation', Icons.animation_rounded, 'Animation'),
       ('transitions', Icons.compare_rounded, 'Transitions'),
+      ('luts', Icons.filter_vintage_rounded, 'Filters/LUT'),
       ('ratio', Icons.aspect_ratio_rounded, 'Ratio'),
-      ('luts', Icons.palette_rounded, 'LUT / FX'),
       ('ai', Icons.auto_awesome_rounded, 'AI Studio'),
     ];
     return Container(
-      height: 62,
+      height: 58,
       decoration: const BoxDecoration(
         color: Color(0xFF0E1016),
         border: Border(top: BorderSide(color: Color(0xFF1F2433))),
@@ -782,13 +1041,13 @@ class _EditorScreenState extends State<EditorScreen> {
               setState(() => _mobileSheet = active ? 'none' : key);
             },
             child: Container(
-              width: 66,
-              padding: const EdgeInsets.symmetric(vertical: 8),
+              width: 64,
+              padding: const EdgeInsets.symmetric(vertical: 6),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(icon, size: 21, color: active ? const Color(0xFFA78BFA) : Colors.white70),
-                  const SizedBox(height: 4),
+                  Icon(icon, size: 20, color: active ? const Color(0xFFA78BFA) : Colors.white70),
+                  const SizedBox(height: 3),
                   Text(
                     label,
                     maxLines: 1,
@@ -808,30 +1067,27 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
-  Widget _buildMobileToolSheet() {
+  Widget _buildMobileToolSheet(double height) {
     return Container(
-      height: 235,
+      height: height,
       decoration: const BoxDecoration(
-        color: Color(0xFF141822),
+        color: Color(0xFF131620),
         border: Border(top: BorderSide(color: Color(0xFF282E40))),
       ),
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
             child: Row(
               children: [
-                Text(
-                  _sheetTitle(_mobileSheet),
-                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                ),
+                Text(_sheetTitle(_mobileSheet), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
                 const Spacer(),
-                if (_mobileSheet == 'animation' || _mobileSheet == 'luts' || _mobileSheet == 'edit')
+                if (_mobileSheet == 'animation' || _mobileSheet == 'luts' || _mobileSheet == 'effects' || _mobileSheet == 'edit')
                   _buildApplyModeToggle(),
                 const SizedBox(width: 6),
                 InkWell(
                   onTap: () => setState(() => _mobileSheet = 'none'),
-                  child: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white70),
+                  child: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white70, size: 20),
                 ),
               ],
             ),
@@ -845,21 +1101,23 @@ class _EditorScreenState extends State<EditorScreen> {
   String _sheetTitle(String k) {
     switch (k) {
       case 'edit':
-        return 'Edit Clip / Layer';
+        return 'Edit Clip';
       case 'audio':
-        return 'Music (104) & SFX (104)';
+        return 'Audio Library • Play to Preview';
       case 'text':
         return 'Text, Fonts (103) & Styles (105)';
+      case 'effects':
+        return 'Video Effects & Adjust';
       case 'animation':
-        return 'Clip Animations (108)';
+        return 'Animation (108)';
       case 'transitions':
         return 'Transitions (112)';
       case 'ratio':
         return 'Aspect Ratio';
       case 'luts':
-        return 'LUTs, Color & Plugins';
+        return 'Filters, LUTs & Plugins';
       case 'ai':
-        return 'AI Studio (Unified Timeline)';
+        return 'AI Studio • Unified Timeline';
       default:
         return '';
     }
@@ -869,8 +1127,8 @@ class _EditorScreenState extends State<EditorScreen> {
     return Container(
       padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
-        color: const Color(0xFF0D0F14),
-        borderRadius: BorderRadius.circular(16),
+        color: const Color(0xFF0B0D12),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: const Color(0xFF2B3142)),
       ),
       child: Row(
@@ -886,12 +1144,12 @@ class _EditorScreenState extends State<EditorScreen> {
   Widget _togglePill(String label, bool active, VoidCallback onTap) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(12),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
         decoration: BoxDecoration(
           color: active ? const Color(0xFF6D4AFF) : Colors.transparent,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(12),
         ),
         child: Text(
           label,
@@ -901,7 +1159,7 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
-  // ==================== DESKTOP PREMIERE-STYLE WORKSPACE ====================
+  // ==================== DESKTOP PREMIERE WORKSPACE ====================
   Widget _buildDesktopWorkspace() {
     return LayoutBuilder(
       builder: (ctx, box) {
@@ -910,7 +1168,8 @@ class _EditorScreenState extends State<EditorScreen> {
         final tlH = totalH * _activeLayout.timelineHeightRatio;
         final leftW = box.maxWidth * _activeLayout.leftPanelRatio;
         final rightW = box.maxWidth * _activeLayout.rightPanelRatio;
-        final centerW = math.max(240.0, box.maxWidth - leftW - rightW - 12);
+        final centerW =
+            math.max(240.0, box.maxWidth - leftW - rightW - 12).toDouble();
 
         return Column(
           children: [
@@ -922,7 +1181,7 @@ class _EditorScreenState extends State<EditorScreen> {
                   _buildVerticalSplitter((dx) {
                     setState(() {
                       _activeLayout = _activeLayout.copyWith(
-                        leftPanelRatio: (_activeLayout.leftPanelRatio + dx / box.maxWidth).clamp(0.16, 0.38),
+                        leftPanelRatio: (_activeLayout.leftPanelRatio + dx / box.maxWidth).clamp(0.16, 0.38).toDouble(),
                       );
                     });
                   }),
@@ -938,7 +1197,7 @@ class _EditorScreenState extends State<EditorScreen> {
                   _buildVerticalSplitter((dx) {
                     setState(() {
                       _activeLayout = _activeLayout.copyWith(
-                        rightPanelRatio: (_activeLayout.rightPanelRatio - dx / box.maxWidth).clamp(0.16, 0.36),
+                        rightPanelRatio: (_activeLayout.rightPanelRatio - dx / box.maxWidth).clamp(0.16, 0.36).toDouble(),
                       );
                     });
                   }),
@@ -949,11 +1208,11 @@ class _EditorScreenState extends State<EditorScreen> {
             _buildHorizontalSplitter((dy) {
               setState(() {
                 _activeLayout = _activeLayout.copyWith(
-                  timelineHeightRatio: (_activeLayout.timelineHeightRatio - dy / totalH).clamp(0.22, 0.55),
+                  timelineHeightRatio: (_activeLayout.timelineHeightRatio - dy / totalH).clamp(0.22, 0.55).toDouble(),
                 );
               });
             }),
-            SizedBox(height: tlH, child: _buildTimeline()),
+            SizedBox(height: tlH, child: _buildCapCutTimeline()),
           ],
         );
       },
@@ -981,8 +1240,8 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   Widget _buildDesktopLeftPanel() {
-    const tabs = ['Media', 'Transitions', 'Animations', 'Audio/SFX', 'Text/Fonts', 'Plugins'];
-    const keys = ['media', 'transitions', 'animation', 'audio', 'text', 'luts'];
+    const tabs = ['Media', 'Transitions', 'Animations', 'Audio/SFX', 'Text/Fonts', 'Plugins', 'AI Studio'];
+    const keys = ['media', 'transitions', 'animation', 'audio', 'text', 'luts', 'ai'];
     return Container(
       color: const Color(0xFF12151E),
       child: Column(
@@ -1067,6 +1326,7 @@ class _EditorScreenState extends State<EditorScreen> {
       case 'ratio':
         return _buildRatioPanel();
       case 'luts':
+      case 'effects':
         return _buildLutsPluginsPanel();
       case 'ai':
         return _buildAiStudioPanel();
@@ -1084,7 +1344,7 @@ class _EditorScreenState extends State<EditorScreen> {
     return Column(
       children: [
         SizedBox(
-          height: 34,
+          height: 30,
           child: ListView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1092,7 +1352,7 @@ class _EditorScreenState extends State<EditorScreen> {
               return Padding(
                 padding: const EdgeInsets.only(right: 6),
                 child: ChoiceChip(
-                  label: Text(cat, style: const TextStyle(fontSize: 11)),
+                  label: Text(cat, style: const TextStyle(fontSize: 10)),
                   selected: _trCategory == cat,
                   onSelected: (_) => setState(() => _trCategory = cat),
                 ),
@@ -1140,31 +1400,14 @@ class _EditorScreenState extends State<EditorScreen> {
               _phaseTab('Out', AnimationPhase.outAnim),
               _phaseTab('Combo', AnimationPhase.combo),
               const Spacer(),
-              Text('Dur: ${(target?.animDuration ?? 0.5).toStringAsFixed(1)}s', style: const TextStyle(fontSize: 11, color: Colors.white60)),
+              Text('Dur: ${(target?.animDuration ?? 0.5).toStringAsFixed(1)}s', style: const TextStyle(fontSize: 10, color: Colors.white60)),
             ],
-          ),
-        ),
-        SizedBox(
-          height: 30,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            children: AnimationsCatalog.categories.map((c) {
-              return Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ChoiceChip(
-                  label: Text(c, style: const TextStyle(fontSize: 10)),
-                  selected: _animCategory == c,
-                  onSelected: (_) => setState(() => _animCategory = c),
-                ),
-              );
-            }).toList(),
           ),
         ),
         Expanded(
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.all(8),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
             itemCount: filtered.length,
             separatorBuilder: (_, __) => const SizedBox(width: 8),
             itemBuilder: (_, i) {
@@ -1198,14 +1441,10 @@ class _EditorScreenState extends State<EditorScreen> {
     return InkWell(
       onTap: () => setState(() => _animPhase = phase),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
         child: Text(
           label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-            color: active ? const Color(0xFFA78BFA) : Colors.white54,
-          ),
+          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: active ? const Color(0xFFA78BFA) : Colors.white54),
         ),
       ),
     );
@@ -1214,11 +1453,7 @@ class _EditorScreenState extends State<EditorScreen> {
   Widget _buildAudioPanel() {
     final cats = _audioIsSfx ? AudioCatalog.sfxCategories : AudioCatalog.musicCategories;
     final all = _audioIsSfx ? AudioCatalog.sfx : AudioCatalog.music;
-    final items = all.where((e) {
-      final catOk = _audioCategory == 'All' || e.category == _audioCategory;
-      final qOk = _audioQuery.isEmpty || e.title.toLowerCase().contains(_audioQuery.toLowerCase());
-      return catOk && qOk;
-    }).toList();
+    final items = all.where((e) => _audioCategory == 'All' || e.category == _audioCategory).toList();
 
     return Column(
       children: [
@@ -1227,7 +1462,7 @@ class _EditorScreenState extends State<EditorScreen> {
           child: Row(
             children: [
               ChoiceChip(
-                label: const Text('Music (104)', style: TextStyle(fontSize: 11)),
+                label: const Text('Music (104)', style: TextStyle(fontSize: 10)),
                 selected: !_audioIsSfx,
                 onSelected: (_) => setState(() {
                   _audioIsSfx = false;
@@ -1236,7 +1471,7 @@ class _EditorScreenState extends State<EditorScreen> {
               ),
               const SizedBox(width: 6),
               ChoiceChip(
-                label: const Text('SFX (104)', style: TextStyle(fontSize: 11)),
+                label: const Text('SFX (104)', style: TextStyle(fontSize: 10)),
                 selected: _audioIsSfx,
                 onSelected: (_) => setState(() {
                   _audioIsSfx = true;
@@ -1246,14 +1481,14 @@ class _EditorScreenState extends State<EditorScreen> {
               const Spacer(),
               TextButton.icon(
                 onPressed: () => _importMedia(_audioIsSfx ? 'sfx' : 'bgm'),
-                icon: const Icon(Icons.upload_file, size: 16),
+                icon: const Icon(Icons.upload_file, size: 15),
                 label: const Text('Upload', style: TextStyle(fontSize: 11)),
               ),
             ],
           ),
         ),
         SizedBox(
-          height: 30,
+          height: 28,
           child: ListView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1275,14 +1510,32 @@ class _EditorScreenState extends State<EditorScreen> {
             itemCount: items.length,
             itemBuilder: (_, i) {
               final item = items[i];
+              final isPlayingThis = _previewingAudioId == item.id;
               return ListTile(
                 dense: true,
-                leading: Icon(item.isSfx ? Icons.graphic_eq : Icons.music_note, color: const Color(0xFF2DD4BF), size: 18),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: InkWell(
+                  onTap: () => _toggleAudioPreview(item),
+                  child: CircleAvatar(
+                    radius: 15,
+                    backgroundColor: isPlayingThis ? const Color(0xFF6D4AFF) : const Color(0xFF222838),
+                    child: Icon(
+                      isPlayingThis ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 18,
+                    ),
+                  ),
+                ),
                 title: Text(item.title, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                 subtitle: Text('${item.category} • ${item.durationSec}s • Royalty-Free', style: const TextStyle(fontSize: 10, color: Colors.white54)),
-                trailing: IconButton(
-                  icon: const Icon(Icons.add_circle_outline, color: Color(0xFF7C5CFF), size: 20),
+                trailing: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF6D4AFF),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+                    minimumSize: const Size(52, 28),
+                  ),
                   onPressed: () => _addAudioLibraryItem(item),
+                  child: const Text('+ Use', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
                 ),
               );
             },
@@ -1299,15 +1552,15 @@ class _EditorScreenState extends State<EditorScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
             children: [
-              ChoiceChip(label: const Text('Fonts (103)', style: TextStyle(fontSize: 11)), selected: _textTab == 0, onSelected: (_) => setState(() => _textTab = 0)),
+              ChoiceChip(label: const Text('Fonts (103)', style: TextStyle(fontSize: 10)), selected: _textTab == 0, onSelected: (_) => setState(() => _textTab = 0)),
               const SizedBox(width: 6),
-              ChoiceChip(label: const Text('Styles (105)', style: TextStyle(fontSize: 11)), selected: _textTab == 1, onSelected: (_) => setState(() => _textTab = 1)),
+              ChoiceChip(label: const Text('Styles (105)', style: TextStyle(fontSize: 10)), selected: _textTab == 1, onSelected: (_) => setState(() => _textTab = 1)),
               const SizedBox(width: 6),
-              ChoiceChip(label: const Text('Anim (105)', style: TextStyle(fontSize: 11)), selected: _textTab == 2, onSelected: (_) => setState(() => _textTab = 2)),
+              ChoiceChip(label: const Text('Anim (105)', style: TextStyle(fontSize: 10)), selected: _textTab == 2, onSelected: (_) => setState(() => _textTab = 2)),
               const Spacer(),
               TextButton.icon(
                 onPressed: () => _addTextClip(text: 'Sample Text'),
-                icon: const Icon(Icons.add, size: 16),
+                icon: const Icon(Icons.add, size: 15),
                 label: const Text('Add', style: TextStyle(fontSize: 11)),
               ),
             ],
@@ -1318,7 +1571,7 @@ class _EditorScreenState extends State<EditorScreen> {
             child: Column(
               children: [
                 SizedBox(
-                  height: 28,
+                  height: 26,
                   child: ListView(
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1532,29 +1785,91 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
+  /// Exact Old-App 2-Step Gemini AI Studio
   Widget _buildAiStudioPanel() {
     return ListView(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       children: [
-        ListTile(
-          dense: true,
-          leading: const Icon(Icons.subtitles, color: Color(0xFFA78BFA)),
-          title: const Text('Offline Auto-Captions (whisper.cpp)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-          subtitle: const Text('Generates editable text clips on Text track', style: TextStyle(fontSize: 11, color: Colors.white54)),
-          trailing: FilledButton(
-            onPressed: () => _addTextClip(text: 'Auto-Caption Sample'),
-            child: const Text('Run'),
+        const Text('1. Gemini Master Prompt', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFFA78BFA))),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                value: _aiVideoType,
+                isDense: true,
+                decoration: const InputDecoration(
+                  filled: true,
+                  fillColor: Color(0xFF0E1016),
+                  contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  border: OutlineInputBorder(),
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'Talking Head / Reel', child: Text('Talking Head / Reel', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'YouTube Vlog', child: Text('YouTube Vlog', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Podcast', child: Text('Podcast', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Product Review', child: Text('Product Review', style: TextStyle(fontSize: 11))),
+                ],
+                onChanged: (v) => setState(() => _aiVideoType = v ?? _aiVideoType),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Row(
+              children: [
+                const Text('B-Roll+Split', style: TextStyle(fontSize: 10, color: Colors.white70)),
+                Switch(value: _aiBrollSplit, onChanged: (v) => setState(() => _aiBrollSplit = v)),
+              ],
+            ),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF), padding: const EdgeInsets.symmetric(horizontal: 10)),
+              onPressed: _copyGeminiMasterPrompt,
+              icon: const Icon(Icons.copy, size: 14),
+              label: const Text('Copy Prompt', style: TextStyle(fontSize: 11)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: _aiScriptCtrl,
+          style: const TextStyle(fontSize: 11),
+          decoration: const InputDecoration(
+            hintText: 'Video Script (optional — corrects AI word spellings)...',
+            isDense: true,
+            filled: true,
+            fillColor: Color(0xFF0E1016),
+            border: OutlineInputBorder(),
           ),
         ),
-        ListTile(
-          dense: true,
-          leading: const Icon(Icons.auto_awesome, color: Color(0xFF38BDF8)),
-          title: const Text('AI Smart Rough Cut + B-Roll', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-          subtitle: const Text('Edits unified timeline—manual tweaks work anytime', style: TextStyle(fontSize: 11, color: Colors.white54)),
-          trailing: FilledButton(
-            onPressed: _splitAtPlayhead,
-            child: const Text('Apply'),
+        const SizedBox(height: 10),
+        const Text('2. Gemini JSON Recipe', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF38BDF8))),
+        const SizedBox(height: 6),
+        TextField(
+          controller: _aiJsonCtrl,
+          maxLines: 2,
+          style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+          decoration: const InputDecoration(
+            hintText: 'Gemini se mila JSON yahan paste karein...',
+            isDense: true,
+            filled: true,
+            fillColor: Color(0xFF0E1016),
+            border: OutlineInputBorder(),
           ),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            OutlinedButton(onPressed: _copyContinuePrompt, child: const Text('+ Continue', style: TextStyle(fontSize: 11))),
+            const SizedBox(width: 6),
+            OutlinedButton(onPressed: _copyBrollListFromJson, child: const Text('Copy B-Rolls', style: TextStyle(fontSize: 11))),
+            const SizedBox(width: 6),
+            Expanded(
+              child: FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+                onPressed: _applyGeminiBlueprint,
+                child: const Text('Apply Blueprint', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+              ),
+            ),
+          ],
         ),
       ],
     );
@@ -1572,33 +1887,58 @@ class _EditorScreenState extends State<EditorScreen> {
       );
     }
     return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       children: [
-        Text(
-          'Editing: ${target.label} (${target.isAdjustmentLayer ? "ADJ Layer" : target.trackType.toUpperCase()})',
-          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFFA78BFA)),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            ActionChip(avatar: const Icon(Icons.content_cut, size: 15), label: const Text('Split', style: TextStyle(fontSize: 11)), onPressed: _splitAtPlayhead),
+            ActionChip(avatar: const Icon(Icons.speed, size: 15), label: Text('Speed ${target.speed}x', style: const TextStyle(fontSize: 11)), onPressed: () {
+              setState(() => target.speed = target.speed == 1.0 ? 1.5 : (target.speed == 1.5 ? 2.0 : 1.0));
+              _saveProject();
+            }),
+            ActionChip(avatar: const Icon(Icons.copy, size: 15), label: const Text('Duplicate', style: TextStyle(fontSize: 11)), onPressed: () {
+              _pushUndo();
+              final dur = target.end - target.start;
+              _proj.clips.add(TimelineClip(
+                id: 'dup_${DateTime.now().microsecondsSinceEpoch}',
+                trackType: target.trackType,
+                mediaUri: target.mediaUri,
+                label: '${target.label} copy',
+                start: target.end,
+                end: target.end + dur,
+              ));
+              setState(() {});
+              _saveProject();
+            }),
+            ActionChip(avatar: const Icon(Icons.ac_unit, size: 15), label: const Text('Freeze', style: TextStyle(fontSize: 11)), onPressed: _splitAtPlayhead),
+            ActionChip(avatar: const Icon(Icons.delete_outline, size: 15, color: Colors.redAccent), label: const Text('Delete', style: TextStyle(fontSize: 11, color: Colors.redAccent)), onPressed: () {
+              _pushUndo();
+              setState(() {
+                _proj.clips.removeWhere((c) => c.id == target.id);
+                _selectedClipId = _proj.clips.isEmpty ? null : _proj.clips.first.id;
+              });
+              _saveProject();
+            }),
+          ],
         ),
-        const SizedBox(height: 6),
         Row(
           children: [
-            Text('Volume ${(target.volume * 100).round()}%', style: const TextStyle(fontSize: 11)),
+            Text('Vol ${(target.volume * 100).round()}%', style: const TextStyle(fontSize: 11)),
             Expanded(
               child: Slider(
-                value: target.volume.clamp(0.0, 2.0),
+                value: target.volume.clamp(0.0, 2.0).toDouble(),
                 min: 0.0,
                 max: 2.0,
                 onChanged: (v) => setState(() => target.volume = v),
                 onChangeEnd: (_) => _saveProject(),
               ),
             ),
-          ],
-        ),
-        Row(
-          children: [
-            Text('Scale ${target.scale.toStringAsFixed(2)}x', style: const TextStyle(fontSize: 11)),
+            Text('Scale ${target.scale.toStringAsFixed(1)}x', style: const TextStyle(fontSize: 11)),
             Expanded(
               child: Slider(
-                value: target.scale.clamp(0.2, 3.0),
+                value: target.scale.clamp(0.2, 3.0).toDouble(),
                 min: 0.2,
                 max: 3.0,
                 onChanged: (v) => setState(() => target.scale = v),
@@ -1607,121 +1947,103 @@ class _EditorScreenState extends State<EditorScreen> {
             ),
           ],
         ),
-        Wrap(
-          spacing: 8,
-          children: [
-            OutlinedButton.icon(onPressed: _splitAtPlayhead, icon: const Icon(Icons.content_cut, size: 15), label: const Text('Split')),
-            OutlinedButton.icon(
-              onPressed: () {
-                _pushUndo();
-                setState(() {
-                  _proj.clips.removeWhere((c) => c.id == target.id);
-                  _selectedClipId = _proj.clips.isEmpty ? null : _proj.clips.first.id;
-                });
-                _saveProject();
-              },
-              icon: const Icon(Icons.delete_outline, size: 15, color: Colors.redAccent),
-              label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
-            ),
-          ],
-        ),
       ],
     );
   }
 
-  // ==================== MULTI-TRACK TIMELINE ====================
-  Widget _buildTimeline() {
-    const pxPerSec = 24.0;
-    final totalSec = math.max(24.0, _proj.durationSec + 6.0);
-    final timelineWidth = totalSec * pxPerSec;
-
+  // ==================== CAPCUT CENTER-LOCKED FILMSTRIP TIMELINE ====================
+  Widget _buildCapCutTimeline() {
+    final totalSec = math.max(20.0, _proj.durationSec + 6.0).toDouble();
     final adjClips = _proj.clips.where((c) => c.trackType == 'adj').toList();
     final arollClips = _proj.clips.where((c) => c.trackType == 'aroll').toList();
     final brollClips = _proj.clips.where((c) => c.trackType == 'broll').toList();
     final audioClips = _proj.clips.where((c) => c.trackType == 'bgm' || c.trackType == 'sfx').toList();
     final textClips = _proj.clips.where((c) => c.trackType == 'text').toList();
 
-    return Container(
-      color: const Color(0xFF0A0C10),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SizedBox(
-          width: timelineWidth + 80,
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final halfW = box.maxWidth / 2;
+        return Container(
+          color: const Color(0xFF0A0C10),
           child: Stack(
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Time Ruler
-                  GestureDetector(
-                    onTapDown: (d) {
-                      setState(() => _playhead = (d.localPosition.dx / pxPerSec).clamp(0.0, totalSec));
-                    },
-                    child: Container(
-                      height: 22,
-                      color: const Color(0xFF12151E),
-                      child: Row(
-                        children: List.generate((totalSec / 2).ceil(), (i) {
-                          return SizedBox(
-                            width: pxPerSec * 2,
-                            child: Text(
-                              _fmtTime(i * 2.0),
-                              style: const TextStyle(fontSize: 10, color: Colors.white54),
+              SingleChildScrollView(
+                controller: _tlScroll,
+                scrollDirection: Axis.horizontal,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: halfW),
+                  child: SizedBox(
+                    width: totalSec * _pxPerSec + 80,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Time Ruler
+                        SizedBox(
+                          height: 20,
+                          child: Row(
+                            children: List.generate((totalSec / 2).ceil(), (i) {
+                              return SizedBox(
+                                width: _pxPerSec * 2,
+                                child: Text(_fmtTime(i * 2.0), style: const TextStyle(fontSize: 9, color: Colors.white54)),
+                              );
+                            }),
+                          ),
+                        ),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (textClips.isNotEmpty) _buildSlimTrack(textClips, const Color(0xFF7C3AED)),
+                                if (adjClips.isNotEmpty) _buildSlimTrack(adjClips, const Color(0xFFD97706)),
+                                _buildMainFilmstripRow(arollClips),
+                                if (brollClips.isNotEmpty) _buildSlimTrack(brollClips, const Color(0xFF2563EB)),
+                                if (audioClips.isNotEmpty) _buildSlimTrack(audioClips, const Color(0xFF0D9488), isAudio: true),
+                              ],
                             ),
-                          );
-                        }),
-                      ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _buildTrackRow('TEXT', textClips, pxPerSec, const Color(0xFF7C3AED), onAdd: () => _addTextClip()),
-                          _buildTrackRow('ADJ', adjClips, pxPerSec, const Color(0xFFD97706), onAdd: () {
-                            setState(() => _applyToAdjLayer = true);
-                            _ensureTargetClipOrAdjLayer();
-                            _saveProject();
-                          }),
-                          _buildMainVideoRow(arollClips, pxPerSec),
-                          _buildTrackRow('B-ROLL', brollClips, pxPerSec, const Color(0xFF2563EB), onAdd: () => _importMedia('broll')),
-                          _buildTrackRow('AUDIO', audioClips, pxPerSec, const Color(0xFF0D9488), onAdd: () => _importMedia('bgm')),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
-              // Playhead Needle
+              // Center-locked sharp white CapCut playhead needle
               Positioned(
-                left: _playhead * pxPerSec,
+                left: halfW - 1,
                 top: 0,
                 bottom: 0,
                 child: IgnorePointer(
-                  child: Container(
-                    width: 2,
-                    color: Colors.white,
+                  child: Column(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
+                      ),
+                      Expanded(child: Container(width: 2, color: Colors.white)),
+                    ],
                   ),
                 ),
               ),
             ],
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
-  Widget _buildMainVideoRow(List<TimelineClip> clips, double pxPerSec) {
+  Widget _buildMainFilmstripRow(List<TimelineClip> clips) {
     return Container(
       height: 54,
-      margin: const EdgeInsets.symmetric(vertical: 3),
+      margin: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         children: [
           ...List.generate(clips.length, (i) {
             final c = clips[i];
             final sel = c.id == _selectedClipId;
-            final w = math.max(54.0, (c.end - c.start) * pxPerSec);
+            final w = math.max(64.0, (c.end - c.start) * _pxPerSec).toDouble();
+            final thumbs = _thumbCache[c.mediaUri] ?? const [];
             return Row(
               children: [
                 GestureDetector(
@@ -1729,23 +2051,39 @@ class _EditorScreenState extends State<EditorScreen> {
                     _selectedClipId = c.id;
                     _applyToAdjLayer = false;
                   }),
-                  child: Container(
-                    width: w,
-                    height: 48,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1F2638),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
-                    ),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        c.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
+                      width: w,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1D2436),
+                        border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
+                        borderRadius: BorderRadius.circular(8),
                       ),
+                      child: thumbs.isNotEmpty
+                          ? Row(
+                              children: List.generate(
+                                  (w / 48).ceil().clamp(1, 16).toInt(), (ti) {
+                                final path = thumbs[ti % thumbs.length];
+                                return Expanded(
+                                  child: Image.file(
+                                    File(path),
+                                    height: 48,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, __, ___) => Container(color: const Color(0xFF1F2638)),
+                                  ),
+                                );
+                              }),
+                            )
+                          : Center(
+                              child: Text(
+                                c.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+                              ),
+                            ),
                     ),
                   ),
                 ),
@@ -1761,10 +2099,7 @@ class _EditorScreenState extends State<EditorScreen> {
                       width: 22,
                       height: 22,
                       margin: const EdgeInsets.symmetric(horizontal: 2),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(5),
-                      ),
+                      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(5)),
                       child: const Icon(Icons.compare_arrows, size: 14, color: Colors.black),
                     ),
                   ),
@@ -1775,13 +2110,10 @@ class _EditorScreenState extends State<EditorScreen> {
           InkWell(
             onTap: () => _importMedia('aroll'),
             child: Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Icon(Icons.add, color: Colors.black),
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8)),
+              child: const Icon(Icons.add, color: Colors.black, size: 20),
             ),
           ),
         ],
@@ -1789,57 +2121,46 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
-  Widget _buildTrackRow(String tag, List<TimelineClip> clips, double pxPerSec, Color color, {VoidCallback? onAdd}) {
+  Widget _buildSlimTrack(List<TimelineClip> clips, Color color, {bool isAudio = false}) {
     return Container(
-      height: 34,
+      height: 30,
       margin: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
-        children: [
-          Container(
-            width: 52,
-            alignment: Alignment.center,
-            margin: const EdgeInsets.only(right: 6),
-            decoration: BoxDecoration(color: const Color(0xFF151924), borderRadius: BorderRadius.circular(5)),
-            child: Text(tag, style: const TextStyle(fontSize: 9, color: Colors.white60, fontWeight: FontWeight.w700)),
-          ),
-          ...clips.map((c) {
-            final sel = c.id == _selectedClipId;
-            final w = math.max(52.0, (c.end - c.start) * pxPerSec);
-            return GestureDetector(
-              onTap: () => setState(() {
-                _selectedClipId = c.id;
-                if (c.trackType == 'adj') _applyToAdjLayer = true;
-              }),
-              child: Container(
-                width: w,
-                height: 30,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                decoration: BoxDecoration(
-                  color: color.withOpacity(0.28),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
-                ),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    c.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
-                  ),
-                ),
+        children: clips.map((c) {
+          final sel = c.id == _selectedClipId;
+          final w = math.max(52.0, (c.end - c.start) * _pxPerSec).toDouble();
+          return GestureDetector(
+            onTap: () => setState(() {
+              _selectedClipId = c.id;
+              if (c.trackType == 'adj') _applyToAdjLayer = true;
+            }),
+            child: Container(
+              width: w,
+              height: 26,
+              margin: const EdgeInsets.only(right: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              decoration: BoxDecoration(
+                color: color.withOpacity(0.32),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
               ),
-            );
-          }),
-          if (onAdd != null)
-            IconButton(
-              icon: const Icon(Icons.add_circle_outline, size: 17, color: Colors.white38),
-              onPressed: onAdd,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              child: Row(
+                children: [
+                  if (isAudio) const Icon(Icons.graphic_eq, size: 12, color: Colors.white70),
+                  if (isAudio) const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      c.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ],
+              ),
             ),
-        ],
+          );
+        }).toList(),
       ),
     );
   }
