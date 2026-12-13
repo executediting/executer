@@ -2,13 +2,54 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import '../models/project_model.dart';
+import '../models/workspace_layout.dart';
 
 class ProjectStore {
+  String? _rootPath;
+  final WorkspaceLayoutStore _layoutStore = WorkspaceLayoutStore();
+
+  String get rootPath {
+    final path = _rootPath;
+    if (path == null) {
+      throw StateError('ProjectStore must be initialized before reading rootPath');
+    }
+    return path;
+  }
+
+  Future<void> init() async {
+    _rootPath = (await _rootDir()).path;
+  }
+
   Future<Directory> _rootDir() async {
     final base = await getApplicationDocumentsDirectory();
-    final dir = Directory('${base.path}/ExecutorStudioV2/projects');
+    final workspace = Directory('${base.path}/ExecutorStudioV2');
+    final dir = Directory('${workspace.path}/projects');
     if (!await dir.exists()) await dir.create(recursive: true);
+    _rootPath = workspace.path;
     return dir;
+  }
+
+  Future<List<VideoProject>> loadAll() => listProjects();
+
+  Future<String> save(VideoProject project) => saveProject(project);
+
+  Future<void> delete(String projectId) => deleteProject(projectId);
+
+  Future<List<WorkspaceLayout>> loadLayouts() => _layoutStore.loadAll();
+
+  Future<void> saveLayout(WorkspaceLayout layout) async {
+    final builtInIds =
+        WorkspaceLayout.defaults().map((item) => item.id).toSet();
+    final layouts = (await _layoutStore.loadAll())
+        .where((item) => !builtInIds.contains(item.id))
+        .toList();
+    final index = layouts.indexWhere((item) => item.id == layout.id);
+    if (index == -1) {
+      layouts.add(layout);
+    } else {
+      layouts[index] = layout;
+    }
+    await _layoutStore.saveAll(layouts);
   }
 
   Future<List<VideoProject>> listProjects() async {

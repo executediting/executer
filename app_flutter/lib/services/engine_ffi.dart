@@ -110,4 +110,35 @@ class EngineBridge {
     malloc.free(pId);
     malloc.free(pPath);
   }
+
+  void registerPlugin(String pluginType, String path) {
+    final fn = _lib?.lookupFunction<
+        Int32 Function(Pointer<Utf8>, Pointer<Utf8>),
+        int Function(Pointer<Utf8>, Pointer<Utf8>)>('exec_register_plugin');
+    if (fn == null) return;
+    final type = pluginType.toNativeUtf8();
+    final pluginPath = path.toNativeUtf8();
+    fn(type, pluginPath);
+    malloc.free(type);
+    malloc.free(pluginPath);
+  }
+}
+
+typedef DeviceProfileSnap = DeviceProfile;
+
+class EngineFfi {
+  EngineFfi._();
+
+  static final EngineFfi instance = EngineFfi._();
+  final EngineBridge _bridge = EngineBridge();
+
+  void init(String workspaceDir) => _bridge.init(workspaceDir);
+
+  DeviceProfileSnap probeDevice() => _bridge.probeDevice();
+
+  void openProject(String projectId, String jsonPath) =>
+      _bridge.openProject(projectId, jsonPath);
+
+  void registerPlugin(String pluginType, String path) =>
+      _bridge.registerPlugin(pluginType, path);
 }

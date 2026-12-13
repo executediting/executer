@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show FontFeature;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import '../data/animations_catalog.dart';
@@ -83,7 +84,10 @@ class _EditorScreenState extends State<EditorScreen> {
     if (_proj.clips.isNotEmpty) {
       _selectedClipId = _proj.clips.first.id;
     }
-    EngineFfi.instance.openProject(_proj.id, '${widget.store.rootPath}/${_proj.id}.json');
+    EngineFfi.instance.openProject(
+      _proj.id,
+      '${widget.store.rootPath}/projects/${_proj.id}/project.json',
+    );
   }
 
   @override

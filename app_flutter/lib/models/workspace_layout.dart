@@ -2,56 +2,83 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
-class DesktopWorkspaceLayout {
+class WorkspaceLayout {
+  String id;
   String name;
-  double leftPanelFraction;     // Media / Plugins / Audio Library
-  double rightPanelFraction;    // Inspector / Effects / AI Assist
-  double bottomTimelineFraction;// Timeline height fraction
-  int activeLeftTab;            // 0: Media, 1: Transitions, 2: Audio/SFX, 3: Plugins/LUTs
-  int activeRightTab;           // 0: Inspector, 1: Captions, 2: AI Assist
+  double leftPanelRatio;
+  double rightPanelRatio;
+  double timelineHeightRatio;
+  int activeLeftTab;
+  int activeRightTab;
 
-  DesktopWorkspaceLayout({
+  WorkspaceLayout({
+    String? id,
     required this.name,
-    this.leftPanelFraction = 0.24,
-    this.rightPanelFraction = 0.24,
-    this.bottomTimelineFraction = 0.36,
+    double? leftPanelRatio,
+    double? rightPanelRatio,
+    double? timelineHeightRatio,
+    double? leftPanelFraction,
+    double? rightPanelFraction,
+    double? bottomTimelineFraction,
     this.activeLeftTab = 0,
     this.activeRightTab = 0,
-  });
+  })  : id = id ?? name,
+        leftPanelRatio = leftPanelRatio ?? leftPanelFraction ?? 0.24,
+        rightPanelRatio = rightPanelRatio ?? rightPanelFraction ?? 0.24,
+        timelineHeightRatio =
+            timelineHeightRatio ?? bottomTimelineFraction ?? 0.36;
 
-  DesktopWorkspaceLayout copyWith({String? name}) => DesktopWorkspaceLayout(
+  double get leftPanelFraction => leftPanelRatio;
+  double get rightPanelFraction => rightPanelRatio;
+  double get bottomTimelineFraction => timelineHeightRatio;
+
+  WorkspaceLayout copyWith({
+    String? id,
+    String? name,
+    double? leftPanelRatio,
+    double? rightPanelRatio,
+    double? timelineHeightRatio,
+  }) =>
+      WorkspaceLayout(
+        id: id ?? this.id,
         name: name ?? this.name,
-        leftPanelFraction: leftPanelFraction,
-        rightPanelFraction: rightPanelFraction,
-        bottomTimelineFraction: bottomTimelineFraction,
+        leftPanelRatio: leftPanelRatio ?? this.leftPanelRatio,
+        rightPanelRatio: rightPanelRatio ?? this.rightPanelRatio,
+        timelineHeightRatio: timelineHeightRatio ?? this.timelineHeightRatio,
         activeLeftTab: activeLeftTab,
         activeRightTab: activeRightTab,
       );
 
   Map<String, dynamic> toJson() => {
+        'id': id,
         'name': name,
-        'leftPanelFraction': leftPanelFraction,
-        'rightPanelFraction': rightPanelFraction,
-        'bottomTimelineFraction': bottomTimelineFraction,
+        'leftPanelFraction': leftPanelRatio,
+        'rightPanelFraction': rightPanelRatio,
+        'bottomTimelineFraction': timelineHeightRatio,
         'activeLeftTab': activeLeftTab,
         'activeRightTab': activeRightTab,
       };
 
-  factory DesktopWorkspaceLayout.fromJson(Map<String, dynamic> j) => DesktopWorkspaceLayout(
+  factory WorkspaceLayout.fromJson(Map<String, dynamic> j) => WorkspaceLayout(
+        id: (j['id'] as String?) ?? (j['name'] as String?) ?? 'Editing',
         name: (j['name'] as String?) ?? 'Editing',
-        leftPanelFraction: ((j['leftPanelFraction'] as num?)?.toDouble() ?? 0.24).clamp(0.14, 0.40),
-        rightPanelFraction: ((j['rightPanelFraction'] as num?)?.toDouble() ?? 0.24).clamp(0.14, 0.40),
-        bottomTimelineFraction: ((j['bottomTimelineFraction'] as num?)?.toDouble() ?? 0.36).clamp(0.22, 0.60),
+        leftPanelRatio: ((j['leftPanelFraction'] as num?)?.toDouble() ?? 0.24).clamp(0.14, 0.40).toDouble(),
+        rightPanelRatio: ((j['rightPanelFraction'] as num?)?.toDouble() ?? 0.24).clamp(0.14, 0.40).toDouble(),
+        timelineHeightRatio: ((j['bottomTimelineFraction'] as num?)?.toDouble() ?? 0.36).clamp(0.22, 0.60).toDouble(),
         activeLeftTab: (j['activeLeftTab'] as num?)?.toInt() ?? 0,
         activeRightTab: (j['activeRightTab'] as num?)?.toInt() ?? 0,
       );
 
-  static List<DesktopWorkspaceLayout> defaults() => [
-        DesktopWorkspaceLayout(name: 'Editing', leftPanelFraction: 0.24, rightPanelFraction: 0.24, bottomTimelineFraction: 0.36, activeLeftTab: 0, activeRightTab: 0),
-        DesktopWorkspaceLayout(name: 'Color & LUTs', leftPanelFraction: 0.26, rightPanelFraction: 0.28, bottomTimelineFraction: 0.30, activeLeftTab: 3, activeRightTab: 0),
-        DesktopWorkspaceLayout(name: 'Audio & Captions', leftPanelFraction: 0.24, rightPanelFraction: 0.26, bottomTimelineFraction: 0.40, activeLeftTab: 2, activeRightTab: 1),
+  static List<WorkspaceLayout> defaults() => [
+        WorkspaceLayout(name: 'Editing', leftPanelRatio: 0.24, rightPanelRatio: 0.24, timelineHeightRatio: 0.36, activeLeftTab: 0, activeRightTab: 0),
+        WorkspaceLayout(name: 'Color & LUTs', leftPanelRatio: 0.26, rightPanelRatio: 0.28, timelineHeightRatio: 0.30, activeLeftTab: 3, activeRightTab: 0),
+        WorkspaceLayout(name: 'Audio & Captions', leftPanelRatio: 0.24, rightPanelRatio: 0.26, timelineHeightRatio: 0.40, activeLeftTab: 2, activeRightTab: 1),
       ];
+
+  static List<WorkspaceLayout> builtInPresets() => defaults();
 }
+
+typedef DesktopWorkspaceLayout = WorkspaceLayout;
 
 class WorkspaceLayoutStore {
   Future<File> _file() async {
@@ -61,20 +88,20 @@ class WorkspaceLayoutStore {
     return File('${dir.path}/workspace_layouts.json');
   }
 
-  Future<List<DesktopWorkspaceLayout>> loadAll() async {
+  Future<List<WorkspaceLayout>> loadAll() async {
     try {
       final f = await _file();
       if (await f.exists()) {
         final list = jsonDecode(await f.readAsString()) as List;
         if (list.isNotEmpty) {
-          return list.map((e) => DesktopWorkspaceLayout.fromJson(Map<String, dynamic>.from(e as Map))).toList();
+          return list.map((e) => WorkspaceLayout.fromJson(Map<String, dynamic>.from(e as Map))).toList();
         }
       }
     } catch (_) {}
-    return DesktopWorkspaceLayout.defaults();
+    return WorkspaceLayout.defaults();
   }
 
-  Future<void> saveAll(List<DesktopWorkspaceLayout> layouts) async {
+  Future<void> saveAll(List<WorkspaceLayout> layouts) async {
     final f = await _file();
     await f.writeAsString(jsonEncode(layouts.map((l) => l.toJson()).toList()));
   }
