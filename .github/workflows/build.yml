@@ -42,7 +42,7 @@ jobs:
                   open("android/build.gradle", "w").write(root_g)
           if os.path.exists("android/build.gradle.kts"):
               root_k = open("android/build.gradle.kts").read()
-              hook_k = "\nsubprojects {\n    plugins.withId(\"com.android.library\") {\n        extensions.configure<com.android.build.gradle.LibraryExtension> {\n            compileSdk = 36\n        }\n    }\n}\n"
+              hook_k = "\nsubprojects {\n    afterEvaluate {\n        if (plugins.hasPlugin(\"com.android.library\")) {\n            extensions.configure<com.android.build.gradle.LibraryExtension> {\n                compileSdk = 36\n            }\n        }\n    }\n}\n"
               if "compileSdk = 36" not in root_k:
                   root_k = hook_k + root_k
                   open("android/build.gradle.kts", "w").write(root_k)
