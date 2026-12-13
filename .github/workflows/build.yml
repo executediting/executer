@@ -21,6 +21,14 @@ jobs:
         with:
           channel: 'stable'
           cache: true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('app_flutter/pubspec.yaml', '.github/workflows/build.yml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
       - name: Install Android NDK, CMake & API 36 SDK
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
@@ -29,9 +37,77 @@ jobs:
         working-directory: app_flutter
         run: |
           flutter create --platforms=android --org com.executor.studio .
-          flutter pub get
           python3 - << 'PY'
           import os, re
+
+          mirror_url = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          def matching_brace(text, opening):
+              depth = 0
+              for index in range(opening, len(text)):
+                  if text[index] == "{":
+                      depth += 1
+                  elif text[index] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return index
+              raise RuntimeError(f"Unclosed Gradle block at offset {opening}")
+
+          def blocks_within(text, pattern, offset=0):
+              for match in re.finditer(pattern + r"\s*\{", text):
+                  opening = text.find("{", match.start(), match.end())
+                  closing = matching_brace(text, opening)
+                  yield opening + offset, closing + offset
+
+          def prepend_mirror(path, required_scope, optional_scope=None):
+              if not os.path.exists(path):
+                  raise RuntimeError(f"Missing generated Gradle file: {path}")
+              text = open(path).read()
+              syntax = (
+                  f'maven {{ url = uri("{mirror_url}") }}'
+                  if path.endswith(".kts")
+                  else f'maven {{ url "{mirror_url}" }}'
+              )
+              scopes = list(blocks_within(text, required_scope))
+              if not scopes:
+                  raise RuntimeError(f"Missing {required_scope} block in {path}")
+              repository_ranges = []
+              for start, end in scopes:
+                  repository_ranges.extend(
+                      blocks_within(text[start:end + 1], r"repositories", start)
+                  )
+              if optional_scope:
+                  for start, end in blocks_within(text, optional_scope):
+                      repository_ranges.extend(
+                          blocks_within(text[start:end + 1], r"repositories", start)
+                      )
+              if not repository_ranges:
+                  raise RuntimeError(f"Missing repositories block in {path}")
+              for opening, closing in sorted(repository_ranges, reverse=True):
+                  block = text[opening:closing + 1]
+                  if mirror_url in block:
+                      continue
+                  line_start = text.rfind("\n", 0, opening) + 1
+                  indent = re.match(r"\s*", text[line_start:opening]).group()
+                  text = text[:opening + 1] + "\n" + indent + "    " + syntax + text[opening + 1:]
+              open(path, "w").write(text)
+
+          settings = next(
+              (path for path in ("android/settings.gradle.kts", "android/settings.gradle") if os.path.exists(path)),
+              None,
+          )
+          if not settings:
+              raise RuntimeError("Missing generated Android settings.gradle(.kts)")
+          prepend_mirror(settings, r"pluginManagement", r"dependencyResolutionManagement")
+
+          root_gradle = next(
+              (path for path in ("android/build.gradle.kts", "android/build.gradle") if os.path.exists(path)),
+              None,
+          )
+          if not root_gradle:
+              raise RuntimeError("Missing generated Android build.gradle(.kts)")
+          prepend_mirror(root_gradle, r"allprojects")
+
           for p in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
               if os.path.exists(p):
                   txt = open(p).read()
@@ -128,6 +204,7 @@ jobs:
                   txt = txt.rstrip() + "\n\ndependencies {\n" + dependency + "}\n"
           open(gradle, "w").write(txt)
           PY
+          flutter pub get
           mkdir -p android/app/src/main/res/xml
           cp ../android_override/file_paths.xml android/app/src/main/res/xml/file_paths.xml
           python3 - << 'PY'
@@ -209,7 +286,7 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release
           cmake --build ../build_android --parallel
           cp ../build_android/libexecutor_engine.so android/app/src/main/jniLibs/arm64-v8a/
-          flutter build apk --release \
+          GRADLE_OPTS="-Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000" flutter build apk --release \
             --build-number=${{ github.run_number }} \
             --build-name=2.0.${{ github.run_number }}
           cp build/app/outputs/flutter-apk/app-release.apk "../ExecuterPro-v2.0.${{ github.run_number }}.apk"
