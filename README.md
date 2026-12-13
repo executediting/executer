@@ -11,3 +11,4 @@
 - **User-Choice Proxy**: `Auto`, `Original`, `720p`, `480p` + live memory-pressure fallback.
 - **External Plugins, Audio Library & Captions**: `.cube` 3D LUTs, `gl-transitions`/ISF shaders (live preview), Lottie `.json`, Desktop `OFX` & `VST3` hosts, bundled + cloud + custom Audio/SFX library, offline `whisper.cpp` captions, and `.SRT`/`.VTT`/`.ASS`/`Premiere XML`/`.otio` exchange.
 - **Zero-PC Cloud Build**: Push to GitHub -> `.github/workflows/build.yml` builds Android `.apk` and Windows `.exe`.
+- **In-App Android Updates**: Android releases are published as direct APKs with version metadata and can be installed from the Projects screen without removing saved projects. Sideload builds use the stable development signing key in `android_override/executer-release.jks`; it is not suitable for Google Play distribution.

@@ -1,16 +1,22 @@
 package com.executor.studio
 
 import android.graphics.Bitmap
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.exp
@@ -27,6 +33,24 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getAppVersionCode" -> {
+                        val packageInfo = packageManager.getPackageInfo(packageName, 0)
+                        @Suppress("DEPRECATION")
+                        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            packageInfo.longVersionCode
+                        } else {
+                            packageInfo.versionCode.toLong()
+                        }
+                        result.success(versionCode)
+                    }
+                    "downloadAndInstallApk" -> {
+                        val apkUrl = call.argument<String>("url")
+                        if (apkUrl.isNullOrBlank()) {
+                            result.error("INVALID_URL", "An APK download URL is required.", null)
+                        } else {
+                            downloadAndInstallApk(apkUrl, result)
+                        }
+                    }
                     "extractThumbnails" -> {
                         val videoPath = call.argument<String>("videoPath") ?: ""
                         val outDir = call.argument<String>("outDir") ?: cacheDir.absolutePath
@@ -51,6 +75,59 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String, result: MethodChannel.Result) {
+        thread {
+            try {
+                val url = URL(apkUrl)
+                require(url.protocol == "https" && url.host.equals("github.com", ignoreCase = true)) {
+                    "APK updates must be downloaded from GitHub Releases."
+                }
+
+                val apkFile = File(cacheDir, "update.apk")
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    if (connection.responseCode !in 200..299) {
+                        throw java.io.IOException("APK download returned HTTP ${connection.responseCode}.")
+                    }
+                    connection.inputStream.use { input ->
+                        FileOutputStream(apkFile).use { output -> input.copyTo(output) }
+                    }
+                    if (apkFile.length() == 0L) {
+                        throw java.io.IOException("The downloaded APK is empty.")
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+
+                runOnUiThread {
+                    try {
+                        val apkUri: Uri = FileProvider.getUriForFile(
+                            this,
+                            "$packageName.fileprovider",
+                            apkFile
+                        )
+                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(apkUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(installIntent)
+                        result.success(null)
+                    } catch (error: Exception) {
+                        result.error("APK_INSTALL_FAILED", error.message, null)
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    result.error("APK_DOWNLOAD_FAILED", error.message, null)
+                }
+            }
+        }
     }
 
     private fun extractFrames(videoPath: String, outDir: String, count: Int): List<String> {

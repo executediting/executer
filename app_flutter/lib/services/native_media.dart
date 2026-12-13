@@ -4,6 +4,16 @@ import 'package:flutter/services.dart';
 class NativeMedia {
   static const MethodChannel _ch = MethodChannel('executer_pro/media');
 
+  static Future<int> getAppVersionCode() async {
+    if (!Platform.isAndroid) return 0;
+    return await _ch.invokeMethod<int>('getAppVersionCode') ?? 0;
+  }
+
+  static Future<void> downloadAndInstallApk(String url) async {
+    if (!Platform.isAndroid) return;
+    await _ch.invokeMethod<void>('downloadAndInstallApk', {'url': url});
+  }
+
   /// Extracts [count] JPEG thumbnail file paths for a video file using Android MediaMetadataRetriever.
   static Future<List<String>> extractThumbnails({
     required String videoPath,

@@ -1,5 +1,8 @@
 name: Build Executer Pro (Android APK & Windows EXE)
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ main, master ]
@@ -50,8 +53,71 @@ jobs:
           if os.path.exists(manifest):
               m = open(manifest).read()
               m = re.sub(r'android:label="[^"]*"', 'android:label="Executer Pro"', m)
+              if "android.permission.INTERNET" not in m:
+                  m = re.sub(r'(<manifest\b[^>]*>)', r'\1\n    <uses-permission android:name="android.permission.INTERNET" />', m, count=1)
+              if "android.permission.REQUEST_INSTALL_PACKAGES" not in m:
+                  m = re.sub(r'(<manifest\b[^>]*>)', r'\1\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />', m, count=1)
+              if "androidx.core.content.FileProvider" not in m:
+                  provider = """        <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              """
+                  m = m.replace("</application>", provider + "    </application>")
               open(manifest, "w").write(m)
+
+          gradle_files = [p for p in ["android/app/build.gradle", "android/app/build.gradle.kts"] if os.path.exists(p)]
+          if len(gradle_files) != 1:
+              raise RuntimeError(f"Expected one Android app Gradle file, found {gradle_files}")
+          gradle = gradle_files[0]
+          txt = open(gradle).read()
+          if gradle.endswith(".kts"):
+              signing = '''    signingConfigs {
+                  create("release") {
+                      storeFile = rootProject.file("../../android_override/executer-release.jks")
+                      storePassword = "executer-dev-key"
+                      keyAlias = "executer-release"
+                      keyPassword = "executer-dev-key"
+                  }
+              }
+              '''
+              release_signing = '            signingConfig = signingConfigs.getByName("release")\n'
+              dependency = '    implementation("androidx.core:core:1.15.0")\n'
+          else:
+              signing = '''    signingConfigs {
+              release {
+                  storeFile rootProject.file("../../android_override/executer-release.jks")
+                  storePassword "executer-dev-key"
+                  keyAlias "executer-release"
+                  keyPassword "executer-dev-key"
+              }
+          }
+          '''
+              release_signing = '            signingConfig signingConfigs.release\n'
+              dependency = "    implementation 'androidx.core:core:1.15.0'\n"
+
+          if not re.search(r'(?m)^\s*signingConfigs\s*\{', txt):
+              txt, count = re.subn(r'(android\s*\{)', r'\1\n' + signing, txt, count=1)
+              if count != 1:
+                  raise RuntimeError(f"Could not configure signing in {gradle}")
+          release_pattern = r'(buildTypes\s*\{\s*release\s*\{)'
+          if not re.search(r'(?m)^\s*signingConfig\s*(?:=)?\s*signingConfigs(?:\.getByName\("release"\)|\.release)\s*$', txt):
+              txt, count = re.subn(release_pattern, r'\1\n' + release_signing, txt, count=1)
+              if count != 1:
+                  raise RuntimeError(f"Could not configure the release build type in {gradle}")
+          if "androidx.core:core:" not in txt:
+              txt, count = re.subn(r'(dependencies\s*\{)', r'\1\n' + dependency, txt, count=1)
+              if count != 1:
+                  raise RuntimeError(f"Could not add FileProvider dependency to {gradle}")
+          open(gradle, "w").write(txt)
           PY
+          mkdir -p android/app/src/main/res/xml
+          cp ../android_override/file_paths.xml android/app/src/main/res/xml/file_paths.xml
           mkdir -p android/app/src/main/kotlin/com/executor/studio
           cp ../android_override/MainActivity.kt android/app/src/main/kotlin/com/executor/studio/MainActivity.kt
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
@@ -60,11 +126,23 @@ jobs:
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release
           cmake --build ../build_android --parallel
           cp ../build_android/libexecutor_engine.so android/app/src/main/jniLibs/arm64-v8a/
-          flutter build apk --release
+          flutter build apk --release \
+            --build-number=${{ github.run_number }} \
+            --build-name=2.0.${{ github.run_number }}
+          cp build/app/outputs/flutter-apk/app-release.apk "../ExecuterPro-v2.0.${{ github.run_number }}.apk"
+          printf '{"versionCode": %s, "versionName": "2.0.%s", "apkName": "ExecuterPro-v2.0.%s.apk"}\n' \
+            "${{ github.run_number }}" "${{ github.run_number }}" "${{ github.run_number }}" > ../version.json
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: Executer Pro 2.0.${{ github.run_number }}
+          files: |
+            ExecuterPro-v2.0.${{ github.run_number }}.apk
+            version.json
       - uses: actions/upload-artifact@v4
         with:
           name: ExecuterPro-Android-APK
-          path: app_flutter/build/app/outputs/flutter-apk/app-release.apk
+          path: ExecuterPro-v2.0.${{ github.run_number }}.apk
 
   build-windows:
     runs-on: windows-latest

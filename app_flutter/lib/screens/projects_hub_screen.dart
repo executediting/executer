@@ -1,7 +1,13 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/project_model.dart';
 import '../services/engine_ffi.dart';
+import '../services/native_media.dart';
 import '../services/project_store.dart';
 import 'editor_screen.dart';
 
@@ -16,6 +22,8 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
   final ProjectStore _store = ProjectStore();
   List<VideoProject> _projects = [];
   bool _loading = true;
+  bool _checkingForUpdates = false;
+  bool _updateDialogVisible = false;
   DeviceProfileSnap? _hw;
 
   @override
@@ -35,6 +43,180 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       _projects = list;
       _loading = false;
     });
+    unawaited(_checkForUpdates());
+  }
+
+  Future<Map<String, dynamic>> _getReleaseJson(HttpClient client, Uri uri) async {
+    final request = await client.getUrl(uri).timeout(const Duration(seconds: 15));
+    request.headers
+      ..set(HttpHeaders.acceptHeader, 'application/vnd.github+json')
+      ..set(HttpHeaders.userAgentHeader, 'Executer-Pro-Updater');
+    final response = await request.close().timeout(const Duration(seconds: 15));
+    if (response.statusCode != HttpStatus.ok) {
+      await response.drain<void>();
+      throw HttpException('GitHub returned HTTP ${response.statusCode}.', uri: uri);
+    }
+    final body = await utf8.decoder.bind(response).join().timeout(const Duration(seconds: 15));
+    final decoded = jsonDecode(body);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('GitHub returned an invalid release response.');
+    }
+    return decoded;
+  }
+
+  Future<void> _checkForUpdates({bool manual = false}) async {
+    if (!Platform.isAndroid || _checkingForUpdates) return;
+    _checkingForUpdates = true;
+    final client = HttpClient();
+    try {
+      final currentVersion = await NativeMedia.getAppVersionCode();
+      final release = await _getReleaseJson(
+        client,
+        Uri.https('api.github.com', '/repos/executediting/executer/releases/latest'),
+      );
+      final assets = release['assets'];
+      if (assets is! List) {
+        throw const FormatException('The latest GitHub release has no assets list.');
+      }
+
+      Map<String, dynamic>? versionAsset;
+      for (final asset in assets) {
+        if (asset is Map<String, dynamic> && asset['name'] == 'version.json') {
+          versionAsset = asset;
+          break;
+        }
+      }
+
+      int? latestVersion;
+      String? versionName;
+      String? apkName;
+      if (versionAsset != null && versionAsset['browser_download_url'] is String) {
+        final metadataUrl = Uri.tryParse(versionAsset['browser_download_url'] as String);
+        if (metadataUrl == null || metadataUrl.scheme != 'https' || metadataUrl.host != 'github.com') {
+          throw const FormatException('The release metadata URL is invalid.');
+        }
+        final metadata = await _getReleaseJson(client, metadataUrl);
+        final versionCode = metadata['versionCode'];
+        if (versionCode is! num || metadata['versionName'] is! String || metadata['apkName'] is! String) {
+          throw const FormatException('The release version metadata is invalid.');
+        }
+        latestVersion = versionCode.toInt();
+        versionName = metadata['versionName'] as String;
+        apkName = metadata['apkName'] as String;
+      } else {
+        final tag = release['tag_name'];
+        final match = tag is String ? RegExp(r'^v?2\.0\.(\d+)$').firstMatch(tag) : null;
+        if (match != null) {
+          latestVersion = int.tryParse(match.group(1)!);
+          versionName = tag!.replaceFirst(RegExp(r'^v'), '');
+          apkName = assets
+              .whereType<Map<String, dynamic>>()
+              .map((asset) => asset['name'])
+              .whereType<String>()
+              .firstWhere((name) => name.toLowerCase().endsWith('.apk'), orElse: () => '');
+        }
+      }
+
+      if (latestVersion == null || latestVersion <= currentVersion || apkName == null || !apkName.endsWith('.apk')) {
+        if (manual && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Executer Pro is up to date.')),
+          );
+        }
+        return;
+      }
+
+      String? apkUrl;
+      for (final asset in assets) {
+        if (asset is Map<String, dynamic> && asset['name'] == apkName) {
+          final url = asset['browser_download_url'];
+          if (url is String) apkUrl = url;
+          break;
+        }
+      }
+      final parsedApkUrl = apkUrl == null ? null : Uri.tryParse(apkUrl);
+      if (parsedApkUrl == null || parsedApkUrl.scheme != 'https' || parsedApkUrl.host != 'github.com') {
+        throw const FormatException('The release APK URL is invalid.');
+      }
+
+      if (!mounted || _updateDialogVisible) return;
+      _updateDialogVisible = true;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) {
+          var downloading = false;
+          String? downloadError;
+          return StatefulBuilder(
+            builder: (context, setDialogState) => AlertDialog(
+              backgroundColor: const Color(0xFF171A24),
+              title: const Text('Update Available'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Executer Pro $versionName is ready to install.'),
+                  if (downloading) ...[
+                    const SizedBox(height: 18),
+                    const Center(child: CircularProgressIndicator()),
+                    const SizedBox(height: 10),
+                    const Center(child: Text('Downloading update…', style: TextStyle(color: Colors.white60))),
+                  ],
+                  if (downloadError != null) ...[
+                    const SizedBox(height: 12),
+                    Text(downloadError!, style: const TextStyle(color: Colors.redAccent)),
+                  ],
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: downloading ? null : () => Navigator.pop(dialogContext),
+                  child: const Text('Later'),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+                  onPressed: downloading
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            downloading = true;
+                            downloadError = null;
+                          });
+                          try {
+                            await NativeMedia.downloadAndInstallApk(parsedApkUrl.toString());
+                            if (dialogContext.mounted) Navigator.pop(dialogContext);
+                          } on PlatformException catch (error) {
+                            if (!dialogContext.mounted) return;
+                            setDialogState(() {
+                              downloading = false;
+                              downloadError = error.message ?? 'The update could not be installed.';
+                            });
+                          } on MissingPluginException {
+                            if (!dialogContext.mounted) return;
+                            setDialogState(() {
+                              downloading = false;
+                              downloadError = 'The Android update installer is unavailable.';
+                            });
+                          }
+                        },
+                  child: const Text('Update Now'),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    } on Exception catch (error) {
+      debugPrint('Executer Pro update check failed: $error');
+      if (manual && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not check for updates. Please try again later.')),
+        );
+      }
+    } finally {
+      client.close(force: true);
+      _updateDialogVisible = false;
+      _checkingForUpdates = false;
+    }
   }
 
   Future<void> _showNewProjectModal() async {
@@ -299,6 +481,12 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
           ],
         ),
         actions: [
+          if (Platform.isAndroid)
+            IconButton(
+              tooltip: 'Check for updates',
+              onPressed: _checkingForUpdates ? null : () => _checkForUpdates(manual: true),
+              icon: const Icon(Icons.system_update_alt_rounded),
+            ),
           if (_hw != null)
             Padding(
               padding: const EdgeInsets.only(right: 12),
