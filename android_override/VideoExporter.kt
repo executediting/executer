@@ -58,10 +58,88 @@ internal class VideoExporter(
         val speed: Double,
         val path: String,
     ) {
+        data class AnimationTransform(
+            val scale: Double,
+            val opacity: Double,
+            val dx: Double,
+            val dy: Double,
+            val rotation: Double,
+        )
+
         val duration get() = end - start
         fun number(key: String, default: Double) = (data[key] as? Number)?.toDouble() ?: default
         fun string(key: String, default: String = "") = data[key] as? String ?: default
         fun bool(key: String, default: Boolean = false) = data[key] as? Boolean ?: default
+
+        fun animationTransform(time: Double): AnimationTransform {
+            val elapsed = (time - start).coerceIn(0.0, duration)
+            val animDuration = number("animDuration", 0.5).coerceAtLeast(0.01)
+            var scale = 1.0
+            var opacity = 1.0
+            var dx = 0.0
+            var dy = 0.0
+            var rotation = 0.0
+
+            fun apply(name: String, progress: Double) {
+                val p = progress.coerceIn(0.0, 1.0)
+                val key = name.lowercase()
+                if (key.contains("fade") || key.contains("appear") ||
+                    key.contains("vanish") || key.contains("flash")
+                ) {
+                    opacity *= p
+                }
+                if (key.contains("zoom") || key.contains("pop") || key.contains("scale") ||
+                    key.contains("bounce") || key.contains("snap")
+                ) {
+                    scale *= 0.72 + 0.28 * p
+                }
+                if (key.contains("left")) dx -= (1.0 - p) * 0.22
+                if (key.contains("right")) dx += (1.0 - p) * 0.22
+                if (key.contains("up")) dy -= (1.0 - p) * 0.22
+                if (key.contains("down")) dy += (1.0 - p) * 0.22
+                if (key.contains("spin") || key.contains("rotate") ||
+                    key.contains("tilt") || key.contains("flip")
+                ) {
+                    rotation += (1.0 - p) * 0.15
+                }
+            }
+
+            val inAnimation = string("inAnimation")
+            if (inAnimation.isNotEmpty() && elapsed < animDuration) {
+                val t = (elapsed / animDuration).coerceIn(0.0, 1.0)
+                apply(inAnimation, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+            }
+            val remaining = end - time
+            val outAnimation = string("outAnimation")
+            if (outAnimation.isNotEmpty() && remaining < animDuration) {
+                val t = (remaining / animDuration).coerceIn(0.0, 1.0)
+                apply(outAnimation, t * t * t)
+            }
+            val combo = string("comboAnimation").lowercase()
+            if (combo.isNotEmpty()) {
+                val wave = (sin(elapsed / animDuration * Math.PI * 2.0) + 1.0) / 2.0
+                if (combo.contains("fade") || combo.contains("flash") ||
+                    combo.contains("glitch") || combo.contains("pulse")
+                ) {
+                    opacity *= 0.82 + wave * 0.18
+                }
+                if (combo.contains("zoom") || combo.contains("pop") ||
+                    combo.contains("scale") || combo.contains("bounce") ||
+                    combo.contains("pulse")
+                ) {
+                    scale *= 0.97 + wave * 0.06
+                }
+                if (combo.contains("shake") || combo.contains("wobble") ||
+                    combo.contains("earthquake")
+                ) {
+                    dx += sin(elapsed * 24.0) * 0.008
+                }
+                if (combo.contains("spin") || combo.contains("rotate") || combo.contains("tilt")) {
+                    rotation += sin(elapsed * 4.0) * 0.04
+                }
+            }
+            return AnimationTransform(scale, opacity, dx, dy, rotation)
+        }
     }
 
     private data class AudioPcm(
@@ -72,14 +150,6 @@ internal class VideoExporter(
     )
     private data class VolumeKeyframe(val time: Double, val value: Double, val easing: String)
     private data class VideoMuxState(var track: Int = -1, var started: Boolean = false)
-    private data class AnimationTransform(
-        val scale: Double,
-        val opacity: Double,
-        val dx: Double,
-        val dy: Double,
-        val rotation: Double,
-    )
-
     fun export(config: Map<String, Any?>): String {
         val width = (config["width"] as? Number)?.toInt() ?: 1920
         val height = (config["height"] as? Number)?.toInt() ?: 1080
@@ -320,7 +390,7 @@ internal class VideoExporter(
             if (clip.type != "text" || time < clip.start || time >= clip.end) continue
             val text = clip.string("textContent", clip.string("label"))
             if (text.isBlank()) continue
-            val animation = animationTransform(clip, time)
+            val animation = clip.animationTransform(time)
             val opacity = (clip.number("opacity", 1.0).coerceIn(0.0, 1.0) * animation.opacity)
                 .coerceIn(0.0, 1.0)
             val id = clip.string("textStyleId")
@@ -536,69 +606,6 @@ internal class VideoExporter(
     private fun normalizeVideoRotation(degrees: Int): Int {
         val normalized = ((degrees % 360) + 360) % 360
         return normalized.takeIf { it == 90 || it == 180 || it == 270 } ?: 0
-    }
-
-    private fun animationTransform(clip: Clip, time: Double): AnimationTransform {
-        val elapsed = (time - clip.start).coerceIn(0.0, clip.duration)
-        val duration = clip.number("animDuration", 0.5).coerceAtLeast(0.01)
-        var scale = 1.0
-        var opacity = 1.0
-        var dx = 0.0
-        var dy = 0.0
-        var rotation = 0.0
-
-        fun apply(name: String, progress: Double) {
-            val p = progress.coerceIn(0.0, 1.0)
-            val key = name.lowercase()
-            if (key.contains("fade") || key.contains("appear") || key.contains("vanish") || key.contains("flash")) {
-                opacity *= p
-            }
-            if (key.contains("zoom") || key.contains("pop") || key.contains("scale") ||
-                key.contains("bounce") || key.contains("snap")
-            ) {
-                scale *= 0.72 + 0.28 * p
-            }
-            if (key.contains("left")) dx -= (1.0 - p) * 0.22
-            if (key.contains("right")) dx += (1.0 - p) * 0.22
-            if (key.contains("up")) dy -= (1.0 - p) * 0.22
-            if (key.contains("down")) dy += (1.0 - p) * 0.22
-            if (key.contains("spin") || key.contains("rotate") || key.contains("tilt") || key.contains("flip")) {
-                rotation += (1.0 - p) * 0.15
-            }
-        }
-
-        val inAnimation = clip.string("inAnimation")
-        if (inAnimation.isNotEmpty() && elapsed < duration) {
-            val t = (elapsed / duration).coerceIn(0.0, 1.0)
-            apply(inAnimation, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
-        }
-        val remaining = clip.end - time
-        val outAnimation = clip.string("outAnimation")
-        if (outAnimation.isNotEmpty() && remaining < duration) {
-            val t = (remaining / duration).coerceIn(0.0, 1.0)
-            apply(outAnimation, t * t * t)
-        }
-        val combo = clip.string("comboAnimation").lowercase()
-        if (combo.isNotEmpty()) {
-            val wave = (sin(elapsed / duration * Math.PI * 2.0) + 1.0) / 2.0
-            if (combo.contains("fade") || combo.contains("flash") ||
-                combo.contains("glitch") || combo.contains("pulse")
-            ) {
-                opacity *= 0.82 + wave * 0.18
-            }
-            if (combo.contains("zoom") || combo.contains("pop") || combo.contains("scale") ||
-                combo.contains("bounce") || combo.contains("pulse")
-            ) {
-                scale *= 0.97 + wave * 0.06
-            }
-            if (combo.contains("shake") || combo.contains("wobble") || combo.contains("earthquake")) {
-                dx += sin(elapsed * 24.0) * 0.008
-            }
-            if (combo.contains("spin") || combo.contains("rotate") || combo.contains("tilt")) {
-                rotation += sin(elapsed * 4.0) * 0.04
-            }
-        }
-        return AnimationTransform(scale, opacity, dx, dy, rotation)
     }
 
     private inner class GpuVideoDecoder(
@@ -1320,7 +1327,7 @@ internal class VideoExporter(
         return -1
     }
 
-    private inner class GlesCompositor(
+    private class GlesCompositor(
         private val surface: Surface,
         private val width: Int,
         private val height: Int,
@@ -1467,7 +1474,7 @@ internal class VideoExporter(
             }
             if (transition.contains("zoom")) scale *= 0.65 + 0.35 * inProgress
             if (transition.contains("spin")) rotation += ((1.0 - inProgress) * Math.PI / 2).toFloat()
-            val animation = animationTransform(clip, time)
+            val animation = clip.animationTransform(time)
             alpha *= animation.opacity
             scale = (scale * animation.scale).coerceIn(0.05, 5.0)
             dx += (animation.dx * width).toFloat()
