@@ -1,0 +1,27 @@
+# Build & temporary files
+build_android/
+build_win/
+*.zip
+*.apk
+*.exe
+*.so
+*.dll
+
+# Flutter generated & IDE files
+app_flutter/.dart_tool/
+app_flutter/.packages
+app_flutter/build/
+app_flutter/android/
+app_flutter/windows/
+app_flutter/ios/
+app_flutter/linux/
+app_flutter/macos/
+app_flutter/web/
+app_flutter/.flutter-plugins
+app_flutter/.flutter-plugins-dependencies
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
