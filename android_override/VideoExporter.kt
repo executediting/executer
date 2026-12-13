@@ -1274,6 +1274,7 @@ internal class VideoExporter(
             makeCurrent()
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ids[0])
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -1404,24 +1405,32 @@ internal class VideoExporter(
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
             val program = if (decoder.usingBitmapFallback) bitmapVideoProgram else videoProgram
             GLES20.glUseProgram(program)
+            glCheckError("selecting the video frame program")
             val textureMatrixLocation = requiredUniform(program, "uTextureMatrix")
             GLES20.glUniformMatrix4fv(textureMatrixLocation, 1, false, decoder.textureMatrix, 0)
+            glCheckError("setting the video texture matrix")
             GLES20.glUniform1f(requiredUniform(program, "uAlpha"), alpha.toFloat().coerceIn(0f, 1f))
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uCircle"), if (layout == "pip-circle") 1f else 0f)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            optionalUniform(program, "uCircle")?.let {
+                GLES20.glUniform1f(it, if (layout == "pip-circle") 1f else 0f)
+            }
             if (decoder.usingBitmapFallback) {
                 val bitmap = decoder.takeBitmapFrame()
                     ?: error("The fallback video decoder did not provide a bitmap frame.")
                 try {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
                     GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, decoder.bitmapTextureId)
+                    glCheckError("binding the fallback video texture")
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                    glCheckError("uploading the fallback video frame")
                 } finally {
                     bitmap.recycle()
                 }
             } else {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, decoder.textureId)
+                glCheckError("binding the external video texture")
             }
-            GLES20.glUniform1i(requiredUniform(program, "uTexture"), 0)
+            GLES20.glUniform1i(requiredUniform(program, "uTexture"), if (decoder.usingBitmapFallback) 1 else 0)
             setGradeUniforms(program, clip)
             val lutPath = clip.string("lutPath")
             bindLut(program, lutPath)
@@ -1440,18 +1449,21 @@ internal class VideoExporter(
             GLES20.glViewport(0, 0, width, height)
             GLES20.glDisable(GLES20.GL_BLEND)
             GLES20.glUseProgram(filterProgram)
+            glCheckError("selecting the video adjustment program")
             GLES20.glUniformMatrix4fv(
-                GLES20.glGetUniformLocation(filterProgram, "uTextureMatrix"),
+                requiredUniform(filterProgram, "uTextureMatrix"),
                 1,
                 false,
                 identityMatrix,
                 0,
             )
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            glCheckError("setting the adjustment texture matrix")
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targets[currentTarget].texture)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(filterProgram, "uTexture"), 0)
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(filterProgram, "uEffectAlpha"), opacity)
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(filterProgram, "uAlpha"), 1f)
+            glCheckError("binding the adjustment source texture")
+            GLES20.glUniform1i(requiredUniform(filterProgram, "uTexture"), 1)
+            GLES20.glUniform1f(requiredUniform(filterProgram, "uEffectAlpha"), opacity)
+            GLES20.glUniform1f(requiredUniform(filterProgram, "uAlpha"), 1f)
             setGradeUniforms(filterProgram, clip)
             bindLut(filterProgram, clip.string("lutPath"))
             drawGeometry(filterProgram, fullscreenCorners(), TEX_FLIPPED)
@@ -1466,17 +1478,20 @@ internal class VideoExporter(
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
             GLES20.glUseProgram(overlayProgram)
+            glCheckError("selecting the video overlay program")
             GLES20.glUniformMatrix4fv(
-                GLES20.glGetUniformLocation(overlayProgram, "uTextureMatrix"),
+                requiredUniform(overlayProgram, "uTextureMatrix"),
                 1,
                 false,
                 identityMatrix,
                 0,
             )
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            glCheckError("setting the overlay texture matrix")
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTexture)
+            glCheckError("binding the overlay texture")
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uTexture"), 0)
+            GLES20.glUniform1i(requiredUniform(overlayProgram, "uTexture"), 1)
             drawGeometry(overlayProgram, fullscreenCorners(), TEX_NORMAL)
             GLES20.glDisable(GLES20.GL_BLEND)
             glCheckError("drawing the video overlay")
@@ -1490,16 +1505,19 @@ internal class VideoExporter(
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glUseProgram(overlayProgram)
+            glCheckError("selecting the encoded-frame program")
             GLES20.glUniformMatrix4fv(
-                GLES20.glGetUniformLocation(overlayProgram, "uTextureMatrix"),
+                requiredUniform(overlayProgram, "uTextureMatrix"),
                 1,
                 false,
                 identityMatrix,
                 0,
             )
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            glCheckError("setting the encoded-frame texture matrix")
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targets[currentTarget].texture)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uTexture"), 0)
+            glCheckError("binding the encoded-frame texture")
+            GLES20.glUniform1i(requiredUniform(overlayProgram, "uTexture"), 1)
             drawGeometry(overlayProgram, fullscreenCorners(), TEX_FLIPPED)
             glCheckError("drawing the encoded frame")
             check(EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeUs * 1000L)) {
@@ -1541,25 +1559,28 @@ internal class VideoExporter(
             GLES20.glUniform1f(requiredUniform(program, "uBrightness"), clip.number("brightness", 0.0).toFloat())
             GLES20.glUniform1f(requiredUniform(program, "uContrast"), clip.number("contrast", 1.0).toFloat())
             GLES20.glUniform1f(requiredUniform(program, "uSaturation"), clip.number("saturation", 1.0).toFloat())
-            GLES20.glUniform1i(
-                GLES20.glGetUniformLocation(program, "uBuiltinGrade"),
-                when (clip.string("lutPath").lowercase()) {
+            optionalUniform(program, "uBuiltinGrade")?.let {
+                GLES20.glUniform1i(it, when (clip.string("lutPath").lowercase()) {
                     "builtin://teal_orange.cube" -> 1
                     "builtin://kodak_2383.cube" -> 2
                     "builtin://glow.fs" -> 3
                     else -> 0
-                },
-            )
-            GLES20.glUniform2f(
-                GLES20.glGetUniformLocation(program, "uTexelSize"),
-                1f / width.coerceAtLeast(1),
-                1f / height.coerceAtLeast(1),
-            )
+                })
+            }
+            optionalUniform(program, "uTexelSize")?.let {
+                GLES20.glUniform2f(
+                    it,
+                    1f / width.coerceAtLeast(1),
+                    1f / height.coerceAtLeast(1),
+                )
+            }
         }
 
         private fun bindLut(program: Int, path: String) {
             val lut = luts[path]
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uHasLut"), if (lut == null) 0 else 1)
+            optionalUniform(program, "uHasLut")?.let {
+                GLES20.glUniform1i(it, if (lut == null) 0 else 1)
+            }
             if (lut == null) return
             val textureId = lutTextures.getOrPut(path) {
                 val maxSize = IntArray(1)
@@ -1567,7 +1588,9 @@ internal class VideoExporter(
                 require(lut.size * lut.size <= maxSize[0]) { "The .cube LUT exceeds this device's GL texture limit: $path" }
                 val ids = IntArray(1)
                 GLES20.glGenTextures(1, ids, 0)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 2)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+                glCheckError("binding the LUT texture")
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
@@ -1575,23 +1598,27 @@ internal class VideoExporter(
                 val bitmap = lut.toBitmap()
                 try {
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                    glCheckError("uploading the LUT texture")
                 } finally {
                     bitmap.recycle()
                 }
                 ids[0]
             }
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            // The source is sampled on unit 1 at the same time, so the LUT needs its own 2D unit.
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 2)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uLut"), 1)
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uLutSize"), lut.size.toFloat())
-            GLES20.glUniform3fv(GLES20.glGetUniformLocation(program, "uDomainMin"), 1, lut.domainMin, 0)
-            GLES20.glUniform3fv(GLES20.glGetUniformLocation(program, "uDomainMax"), 1, lut.domainMax, 0)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            glCheckError("binding the LUT texture")
+            optionalUniform(program, "uLut")?.let { GLES20.glUniform1i(it, 2) }
+            optionalUniform(program, "uLutSize")?.let { GLES20.glUniform1f(it, lut.size.toFloat()) }
+            optionalUniform(program, "uDomainMin")?.let { GLES20.glUniform3fv(it, 1, lut.domainMin, 0) }
+            optionalUniform(program, "uDomainMax")?.let { GLES20.glUniform3fv(it, 1, lut.domainMax, 0) }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         }
 
         private fun createTarget(): Target {
             val textureIds = IntArray(1)
             GLES20.glGenTextures(1, textureIds, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureIds[0])
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -1611,6 +1638,7 @@ internal class VideoExporter(
         private fun createTexture2d(): Int {
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
@@ -1632,7 +1660,13 @@ internal class VideoExporter(
             }
         }
 
+        private fun optionalUniform(program: Int, name: String): Int? {
+            return GLES20.glGetUniformLocation(program, name).takeIf { it >= 0 }
+        }
+
         private fun drawGeometry(program: Int, corners: FloatArray, texCoords: FloatArray) {
+            GLES20.glUseProgram(program)
+            glCheckError("selecting the geometry shader program")
             val localCoords = floatArrayOf(0f, 0f, 0f, 1f, 1f, 0f, 1f, 1f)
             vertexBuffer.clear()
             for (vertex in 0..3) {
@@ -1644,24 +1678,35 @@ internal class VideoExporter(
                 vertexBuffer.put(localCoords[vertex * 2 + 1])
             }
             vertexBuffer.position(0)
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+            glCheckError("unbinding the geometry vertex buffer")
+            val maxAttribs = IntArray(1)
+            GLES20.glGetIntegerv(GLES20.GL_MAX_VERTEX_ATTRIBS, maxAttribs, 0)
+            for (index in 0 until maxAttribs[0]) {
+                GLES20.glDisableVertexAttribArray(index)
+            }
             val position = GLES20.glGetAttribLocation(program, "aPosition")
             val texCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
             val local = GLES20.glGetAttribLocation(program, "aLocal")
             if (position >= 0) {
                 GLES20.glEnableVertexAttribArray(position)
                 GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 24, vertexBuffer)
+                glCheckError("setting the position vertex attribute")
             }
             if (texCoord >= 0) {
                 vertexBuffer.position(2)
                 GLES20.glEnableVertexAttribArray(texCoord)
                 GLES20.glVertexAttribPointer(texCoord, 2, GLES20.GL_FLOAT, false, 24, vertexBuffer)
+                glCheckError("setting the texture-coordinate vertex attribute")
             }
             if (local >= 0) {
                 vertexBuffer.position(4)
                 GLES20.glEnableVertexAttribArray(local)
                 GLES20.glVertexAttribPointer(local, 2, GLES20.GL_FLOAT, false, 24, vertexBuffer)
+                glCheckError("setting the local-coordinate vertex attribute")
             }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            glCheckError("drawing geometry")
         }
 
         private fun fullscreenCorners() = floatArrayOf(-1f, 1f, -1f, -1f, 1f, 1f, 1f, -1f)
