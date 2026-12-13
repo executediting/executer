@@ -12,6 +12,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -204,7 +205,11 @@ internal class VideoExporter(
                     for (clip in active) {
                         val sourceTime = clip.inPoint + (time - clip.start) * clip.speed
                         val decoder = decoderByClip.getOrPut(clip) {
-                            GpuVideoDecoder(clip, renderer.createExternalTexture())
+                            GpuVideoDecoder(
+                                clip,
+                                renderer.createExternalTexture(),
+                                renderer.createBitmapTexture(),
+                            )
                         }
                         if (decoder.renderAt((sourceTime * 1_000_000).toLong())) {
                             renderer.drawVideo(decoder, clip, time)
@@ -217,7 +222,7 @@ internal class VideoExporter(
                     drawTexts(overlayCanvas, allClips, time, w, h)
                     drawTransitionOverlays(overlayCanvas, active, time, w, h)
                     renderer.drawOverlay(overlay)
-                    renderer.finish(frame * 1_000_000_000L / fps)
+                    renderer.finish(frame * 1_000_000L / fps)
                     drainVideoEncoder(encoder, muxer, muxState, endOfStream = false)
                     onProgress(0.82 * (frame + 1).toDouble() / frameCount)
                 }
@@ -490,22 +495,30 @@ internal class VideoExporter(
     private inner class GpuVideoDecoder(
         private val clip: Clip,
         val textureId: Int,
+        val bitmapTextureId: Int,
     ) : AutoCloseable {
         private val extractor = MediaExtractor()
         private var descriptor: android.os.ParcelFileDescriptor? = null
         private var decoder: MediaCodec? = null
         private var outputSurface: Surface? = null
         private var texture: SurfaceTexture? = null
+        private var retriever: MediaMetadataRetriever? = null
+        private var bitmapFrame: Bitmap? = null
         private val callbackThread = HandlerThread("executer-frame-${clip.start.toLong()}").apply { start() }
         private val frameLock = Object()
         private var frameAvailable = false
+        private var decodedFrameCount = 0L
         private val eglThread = Thread.currentThread()
+        var usingBitmapFallback = false
+            private set
         private var inputDone = false
         private var outputDone = false
         private var pendingIndex = -1
         private var pendingTimeUs = 0L
         private var pendingFlags = 0
         private var currentTimeUs = Long.MIN_VALUE
+        private var previousTargetUs = Long.MIN_VALUE
+        private var firstFrameDeadlineNs = 0L
         private val requestedSourceStartUs = (clip.inPoint * 1_000_000).toLong()
         private val requestedSourceSpanUs = (clip.duration * clip.speed * 1_000_000).toLong()
         private var sourceDurationUs = Long.MAX_VALUE
@@ -550,6 +563,7 @@ internal class VideoExporter(
                     setOnFrameAvailableListener({
                         synchronized(frameLock) {
                             frameAvailable = true
+                            decodedFrameCount++
                             frameLock.notifyAll()
                         }
                     }, Handler(callbackThread.looper))
@@ -568,6 +582,19 @@ internal class VideoExporter(
             val codec = decoder ?: error("Video decoder is closed.")
             val maxSourceTimeUs = (sourceDurationUs - 1_000L).coerceAtLeast(0L)
             val boundedTargetUs = targetTimeUs.coerceIn(0L, maxSourceTimeUs)
+            check(Thread.currentThread() === eglThread) {
+                "Video frames must be rendered on the EGL rendering thread."
+            }
+            if (usingBitmapFallback) return renderBitmapAt(boundedTargetUs)
+            if (previousTargetUs != Long.MIN_VALUE &&
+                (boundedTargetUs < previousTargetUs || boundedTargetUs - previousTargetUs > 2_000_000L)
+            ) {
+                resetDecoderAt(boundedTargetUs, codec)
+            }
+            previousTargetUs = boundedTargetUs
+            if (currentTimeUs == Long.MIN_VALUE && firstFrameDeadlineNs == 0L) {
+                firstFrameDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+            }
             var attempts = 0
             while (attempts++ < 10_000) {
                 if (pendingIndex >= 0) {
@@ -580,11 +607,17 @@ internal class VideoExporter(
                         if (shouldRenderPending() &&
                             (currentTimeUs == Long.MIN_VALUE || pendingTimeUs - boundedTargetUs < currentDistance)
                         ) {
-                            releasePending(codec, render = true)
+                            releasePending(codec, render = true, fallbackTimeUs = boundedTargetUs)
                         }
+                        if (usingBitmapFallback) return bitmapFrame != null
                         return currentTimeUs != Long.MIN_VALUE
                     }
-                    releasePending(codec, render = shouldRenderPending())
+                    releasePending(
+                        codec,
+                        render = shouldRenderPending(),
+                        fallbackTimeUs = boundedTargetUs,
+                    )
+                    if (usingBitmapFallback) return bitmapFrame != null
                     continue
                 }
                 if (!inputDone) queueInput(codec)
@@ -594,6 +627,12 @@ internal class VideoExporter(
                 when {
                     index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         if (inputDone && outputDone) return currentTimeUs != Long.MIN_VALUE
+                        if (currentTimeUs == Long.MIN_VALUE && decodedFrameCount() == 0L &&
+                            System.nanoTime() >= firstFrameDeadlineNs
+                        ) {
+                            activateBitmapFallback(boundedTargetUs)
+                            return bitmapFrame != null
+                        }
                     }
                     index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
                     index >= 0 -> {
@@ -603,9 +642,14 @@ internal class VideoExporter(
                         if (info.size == 0 || info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             releasePending(codec, render = false)
                         } else if (pendingTimeUs > boundedTargetUs) {
-                            return currentTimeUs != Long.MIN_VALUE
+                            continue
                         } else {
-                            releasePending(codec, render = shouldRenderPending())
+                            releasePending(
+                                codec,
+                                render = shouldRenderPending(),
+                                fallbackTimeUs = boundedTargetUs,
+                            )
+                            if (usingBitmapFallback) return bitmapFrame != null
                         }
                     }
                 }
@@ -637,7 +681,7 @@ internal class VideoExporter(
             extractor.advance()
         }
 
-        private fun releasePending(codec: MediaCodec, render: Boolean) {
+        private fun releasePending(codec: MediaCodec, render: Boolean, fallbackTimeUs: Long = pendingTimeUs) {
             val index = pendingIndex
             val pts = pendingTimeUs
             val flags = pendingFlags
@@ -645,16 +689,37 @@ internal class VideoExporter(
             if (render) {
                 synchronized(frameLock) { frameAvailable = false }
                 codec.releaseOutputBuffer(index, true)
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                val timeoutNs = if (currentTimeUs == Long.MIN_VALUE) {
+                    TimeUnit.MILLISECONDS.toNanos(500)
+                } else {
+                    TimeUnit.SECONDS.toNanos(2)
+                }
+                val deadline = System.nanoTime() + timeoutNs
+                var receivedFrame = false
+                var firstFrameTimedOut = false
                 synchronized(frameLock) {
-                    while (!frameAvailable) {
+                    while (!frameAvailable && !firstFrameTimedOut) {
                         val remaining = deadline - System.nanoTime()
-                        check(remaining > 0) {
-                            "Timed out waiting for decoded video frame at ${pts}us in '${clip.string("label", clip.path)}'."
+                        if (remaining <= 0) {
+                            if (decodedFrameCount == 0L && currentTimeUs == Long.MIN_VALUE) {
+                                firstFrameTimedOut = true
+                            } else {
+                                error(
+                                    "Timed out waiting for decoded video frame at ${pts}us in '${clip.string("label", clip.path)}'.",
+                                )
+                            }
+                        } else {
+                            TimeUnit.NANOSECONDS.timedWait(frameLock, remaining)
                         }
-                        TimeUnit.NANOSECONDS.timedWait(frameLock, remaining)
                     }
-                    frameAvailable = false
+                    if (frameAvailable) {
+                        frameAvailable = false
+                        receivedFrame = true
+                    }
+                }
+                if (!receivedFrame) {
+                    activateBitmapFallback(fallbackTimeUs)
+                    return
                 }
                 check(Thread.currentThread() === eglThread) {
                     "SurfaceTexture frames must be updated on the EGL rendering thread."
@@ -667,6 +732,63 @@ internal class VideoExporter(
                 codec.releaseOutputBuffer(index, false)
             }
             if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+        }
+
+        private fun decodedFrameCount(): Long = synchronized(frameLock) { decodedFrameCount }
+
+        private fun resetDecoderAt(targetTimeUs: Long, codec: MediaCodec) {
+            if (pendingIndex >= 0) {
+                codec.releaseOutputBuffer(pendingIndex, false)
+                pendingIndex = -1
+            }
+            codec.flush()
+            extractor.seekTo(targetTimeUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            synchronized(frameLock) { frameAvailable = false }
+            inputDone = false
+            outputDone = false
+            currentTimeUs = Long.MIN_VALUE
+            firstFrameDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+        }
+
+        private fun activateBitmapFallback(targetTimeUs: Long) {
+            usingBitmapFallback = true
+            renderBitmapAt(targetTimeUs)
+        }
+
+        private fun renderBitmapAt(targetTimeUs: Long): Boolean {
+            val activeRetriever = retriever ?: MediaMetadataRetriever().also { created ->
+                try {
+                    val uri = Uri.parse(clip.path)
+                    when (uri.scheme) {
+                        "content" -> created.setDataSource(context, uri)
+                        "file" -> created.setDataSource(uri.path ?: clip.path)
+                        else -> created.setDataSource(clip.path)
+                    }
+                } catch (error: Exception) {
+                    created.release()
+                    throw error
+                }
+                retriever = created
+            }
+            val frame = activeRetriever.getFrameAtTime(
+                targetTimeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST,
+            ) ?: error(
+                "Unable to extract a fallback video frame at ${targetTimeUs}us in '${clip.string("label", clip.path)}'.",
+            )
+            bitmapFrame?.recycle()
+            bitmapFrame = frame
+            videoWidth = frame.width
+            videoHeight = frame.height
+            Matrix.setIdentityM(textureMatrix, 0)
+            currentTimeUs = targetTimeUs
+            return true
+        }
+
+        fun takeBitmapFrame(): Bitmap? {
+            val frame = bitmapFrame
+            bitmapFrame = null
+            return frame
         }
 
         override fun close() {
@@ -688,6 +810,10 @@ internal class VideoExporter(
             try { extractor.release() } catch (_: Exception) {}
             try { descriptor?.close() } catch (_: Exception) {}
             descriptor = null
+            try { retriever?.release() } catch (_: Exception) {}
+            retriever = null
+            bitmapFrame?.recycle()
+            bitmapFrame = null
             callbackThread.quitSafely()
         }
     }
@@ -1075,11 +1201,13 @@ internal class VideoExporter(
         private val eglContext: android.opengl.EGLContext
         private val windowSurface: android.opengl.EGLSurface
         private var videoProgram: Int = 0
+        private var bitmapVideoProgram: Int = 0
         private var filterProgram: Int = 0
         private var overlayProgram: Int = 0
         private lateinit var targets: Array<Target>
         private val lutTextures = HashMap<String, Int>()
         private val externalTextures = mutableListOf<Int>()
+        private val bitmapTextures = mutableListOf<Int>()
         private var overlayTexture: Int = 0
         private val identityMatrix = floatArrayOf(
             1f, 0f, 0f, 0f,
@@ -1122,6 +1250,7 @@ internal class VideoExporter(
             GLES20.glDisable(GLES20.GL_DEPTH_TEST)
             GLES20.glDisable(GLES20.GL_CULL_FACE)
             videoProgram = createProgram(VERTEX_SHADER, VIDEO_SHADER)
+            bitmapVideoProgram = createProgram(VERTEX_SHADER, BITMAP_VIDEO_SHADER)
             filterProgram = createProgram(VERTEX_SHADER, FILTER_SHADER)
             overlayProgram = createProgram(VERTEX_SHADER, OVERLAY_SHADER)
             targets = Array(2) { createTarget() }
@@ -1130,6 +1259,7 @@ internal class VideoExporter(
         }
 
         fun createExternalTexture(): Int {
+            makeCurrent()
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ids[0])
@@ -1137,11 +1267,21 @@ internal class VideoExporter(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            glCheckError("creating the decoder external texture")
             externalTextures += ids[0]
             return ids[0]
         }
 
+        fun createBitmapTexture(): Int {
+            makeCurrent()
+            val id = createTexture2d()
+            glCheckError("creating the fallback bitmap texture")
+            bitmapTextures += id
+            return id
+        }
+
         fun beginFrame() {
+            makeCurrent()
             currentTarget = 0
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targets[currentTarget].framebuffer)
             GLES20.glViewport(0, 0, width, height)
@@ -1151,9 +1291,11 @@ internal class VideoExporter(
             GLES20.glDisable(GLES20.GL_CULL_FACE)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            glCheckError("clearing the composition frame")
         }
 
         fun drawVideo(decoder: GpuVideoDecoder, clip: Clip, time: Double) {
+            makeCurrent()
             val layout = clip.string("layout", "fullscreen")
             val rect = when (layout) {
                 "pip", "pip-circle" -> RectF(width * 0.52f, height * 0.08f, width * 0.96f, height * 0.45f)
@@ -1229,6 +1371,11 @@ internal class VideoExporter(
                 val start = (1f - crop) / 2f
                 floatArrayOf(0f, 1f - start, 0f, start, 1f, 1f - start, 1f, start)
             }
+            if (decoder.usingBitmapFallback) {
+                for (index in 1 until videoTexCoords.size step 2) {
+                    videoTexCoords[index] = 1f - videoTexCoords[index]
+                }
+            }
             val corners = transformedCorners(rect, rect.centerX() + dx, rect.centerY() + dy, scale.toFloat(), rotation)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targets[currentTarget].framebuffer)
             GLES20.glViewport(0, 0, width, height)
@@ -1243,23 +1390,37 @@ internal class VideoExporter(
             }
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-            GLES20.glUseProgram(videoProgram)
-            val textureMatrixLocation = requiredUniform(videoProgram, "uTextureMatrix")
+            val program = if (decoder.usingBitmapFallback) bitmapVideoProgram else videoProgram
+            GLES20.glUseProgram(program)
+            val textureMatrixLocation = requiredUniform(program, "uTextureMatrix")
             GLES20.glUniformMatrix4fv(textureMatrixLocation, 1, false, decoder.textureMatrix, 0)
-            GLES20.glUniform1f(requiredUniform(videoProgram, "uAlpha"), alpha.toFloat().coerceIn(0f, 1f))
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(videoProgram, "uCircle"), if (layout == "pip-circle") 1f else 0f)
+            GLES20.glUniform1f(requiredUniform(program, "uAlpha"), alpha.toFloat().coerceIn(0f, 1f))
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uCircle"), if (layout == "pip-circle") 1f else 0f)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, decoder.textureId)
-            GLES20.glUniform1i(requiredUniform(videoProgram, "uVideo"), 0)
-            setGradeUniforms(videoProgram, clip)
+            if (decoder.usingBitmapFallback) {
+                val bitmap = decoder.takeBitmapFrame()
+                    ?: error("The fallback video decoder did not provide a bitmap frame.")
+                try {
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, decoder.bitmapTextureId)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                } finally {
+                    bitmap.recycle()
+                }
+            } else {
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, decoder.textureId)
+            }
+            GLES20.glUniform1i(requiredUniform(program, "uTexture"), 0)
+            setGradeUniforms(program, clip)
             val lutPath = clip.string("lutPath")
-            bindLut(videoProgram, lutPath)
-            drawGeometry(videoProgram, corners, videoTexCoords)
+            bindLut(program, lutPath)
+            drawGeometry(program, corners, videoTexCoords)
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             GLES20.glDisable(GLES20.GL_BLEND)
+            glCheckError("drawing a video frame")
         }
 
         fun applyAdjustment(clip: Clip) {
+            makeCurrent()
             val opacity = clip.number("opacity", 1.0).toFloat().coerceIn(0f, 1f)
             if (opacity <= 0f) return
             val nextTarget = 1 - currentTarget
@@ -1283,9 +1444,11 @@ internal class VideoExporter(
             bindLut(filterProgram, clip.string("lutPath"))
             drawGeometry(filterProgram, fullscreenCorners(), TEX_FLIPPED)
             currentTarget = nextTarget
+            glCheckError("applying a video adjustment")
         }
 
         fun drawOverlay(bitmap: Bitmap) {
+            makeCurrent()
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targets[currentTarget].framebuffer)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glEnable(GLES20.GL_BLEND)
@@ -1304,9 +1467,11 @@ internal class VideoExporter(
             GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uTexture"), 0)
             drawGeometry(overlayProgram, fullscreenCorners(), TEX_NORMAL)
             GLES20.glDisable(GLES20.GL_BLEND)
+            glCheckError("drawing the video overlay")
         }
 
-        fun finish(presentationTimeNs: Long) {
+        fun finish(presentationTimeUs: Long) {
+            makeCurrent()
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glDisable(GLES20.GL_BLEND)
@@ -1324,7 +1489,8 @@ internal class VideoExporter(
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targets[currentTarget].texture)
             GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uTexture"), 0)
             drawGeometry(overlayProgram, fullscreenCorners(), TEX_FLIPPED)
-            check(EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)) {
+            glCheckError("drawing the encoded frame")
+            check(EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeUs * 1000L)) {
                 "Unable to set EGL presentation timestamp."
             }
             check(EGL14.eglSwapBuffers(display, windowSurface)) { "Unable to write encoded video frame." }
@@ -1345,8 +1511,13 @@ internal class VideoExporter(
                 GLES20.glDeleteTextures(ids.size, ids, 0)
             }
             GLES20.glDeleteProgram(videoProgram)
+            GLES20.glDeleteProgram(bitmapVideoProgram)
             GLES20.glDeleteProgram(filterProgram)
             GLES20.glDeleteProgram(overlayProgram)
+            if (bitmapTextures.isNotEmpty()) {
+                val ids = bitmapTextures.toIntArray()
+                GLES20.glDeleteTextures(ids.size, ids, 0)
+            }
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             EGL14.eglDestroySurface(display, windowSurface)
             EGL14.eglDestroyContext(display, eglContext)
@@ -1436,6 +1607,19 @@ internal class VideoExporter(
             return ids[0]
         }
 
+        private fun makeCurrent() {
+            check(EGL14.eglMakeCurrent(display, windowSurface, windowSurface, eglContext)) {
+                "Unable to activate the EGL encoder surface."
+            }
+        }
+
+        private fun glCheckError(operation: String) {
+            val error = GLES20.glGetError()
+            check(error == GLES20.GL_NO_ERROR) {
+                "OpenGL error 0x${Integer.toHexString(error)} while $operation."
+            }
+        }
+
         private fun drawGeometry(program: Int, corners: FloatArray, texCoords: FloatArray) {
             val localCoords = floatArrayOf(0f, 0f, 0f, 1f, 1f, 0f, 1f, 1f)
             vertexBuffer.clear()
@@ -1509,6 +1693,7 @@ internal class VideoExporter(
                         "Unable to link an OpenGL compositor shader: ${GLES20.glGetProgramInfoLog(program)}",
                     )
                 }
+                glCheckError("linking an OpenGL compositor shader")
                 return program
             } catch (error: Exception) {
                 if (program != 0) GLES20.glDeleteProgram(program)
@@ -1531,6 +1716,7 @@ internal class VideoExporter(
                 GLES20.glDeleteShader(shader)
                 throw RuntimeException("Unable to compile an OpenGL compositor shader: $infoLog")
             }
+            glCheckError("compiling an OpenGL compositor shader")
             return shader
         }
 
@@ -1604,21 +1790,46 @@ internal class VideoExporter(
                 precision highp float;
                 varying vec2 vTexCoord;
                 varying vec2 vLocal;
-                uniform samplerExternalOES uVideo;
+                uniform samplerExternalOES uTexture;
                 uniform float uAlpha;
                 uniform float uCircle;
                 $GRADE_FUNCTION
                 void main() {
                     if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
-                    vec4 src = texture2D(uVideo, vTexCoord);
+                    vec4 src = texture2D(uTexture, vTexCoord);
                     vec3 color = src.rgb;
                     if (uBuiltinGrade == 3) {
                         vec2 offset = uTexelSize * 3.0;
                         vec3 bloom = (
-                            texture2D(uVideo, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
-                            texture2D(uVideo, vTexCoord + vec2(offset.x, -offset.y)).rgb +
-                            texture2D(uVideo, vTexCoord + vec2(-offset.x, offset.y)).rgb +
-                            texture2D(uVideo, vTexCoord + vec2(offset.x, offset.y)).rgb
+                            texture2D(uTexture, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(offset.x, -offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(-offset.x, offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(offset.x, offset.y)).rgb
+                        ) * 0.25;
+                        color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
+                    }
+                    gl_FragColor = vec4(grade(color), src.a * uAlpha);
+                }
+            """
+            private val BITMAP_VIDEO_SHADER = """
+                precision highp float;
+                varying vec2 vTexCoord;
+                varying vec2 vLocal;
+                uniform sampler2D uTexture;
+                uniform float uAlpha;
+                uniform float uCircle;
+                $GRADE_FUNCTION
+                void main() {
+                    if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
+                    vec4 src = texture2D(uTexture, vTexCoord);
+                    vec3 color = src.rgb;
+                    if (uBuiltinGrade == 3) {
+                        vec2 offset = uTexelSize * 3.0;
+                        vec3 bloom = (
+                            texture2D(uTexture, vTexCoord + vec2(-offset.x, -offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(offset.x, -offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(-offset.x, offset.y)).rgb +
+                            texture2D(uTexture, vTexCoord + vec2(offset.x, offset.y)).rgb
                         ) * 0.25;
                         color += max(bloom - vec3(0.62), vec3(0.0)) * 0.3;
                     }
