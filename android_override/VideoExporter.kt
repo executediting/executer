@@ -339,10 +339,9 @@ internal class VideoExporter(
                 val maxWidth = lines.maxOf { paint.measureText(it) } + paint.textSize * 0.6f
                 val top = y - paint.textSize * 0.9f
                 val bottom = y + (lines.size - 1) * lineHeight + paint.textSize * 0.35f
-                val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = background
-                    alpha = paint.alpha
-                }
+                val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                backgroundPaint.setColor(background)
+                backgroundPaint.setAlpha(paint.alpha)
                 canvas.drawRoundRect(
                     RectF(x - maxWidth / 2, top, x + maxWidth / 2, bottom),
                     paint.textSize * 0.18f,
