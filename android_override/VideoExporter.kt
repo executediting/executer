@@ -1218,6 +1218,7 @@ internal class VideoExporter(
         private var overlayProgram: Int = 0
         private lateinit var targets: Array<Target>
         private val lutTextures = HashMap<String, Int>()
+        private val validatedPrograms = HashSet<Int>()
         private val externalTextures = mutableListOf<Int>()
         private val bitmapTextures = mutableListOf<Int>()
         private var overlayTexture: Int = 0
@@ -1578,10 +1579,16 @@ internal class VideoExporter(
 
         private fun bindLut(program: Int, path: String) {
             val lut = luts[path]
+            optionalUniform(program, "uLut")?.let {
+                GLES20.glUniform1i(it, if (lut == null) 1 else 2)
+            }
             optionalUniform(program, "uHasLut")?.let {
                 GLES20.glUniform1i(it, if (lut == null) 0 else 1)
             }
-            if (lut == null) return
+            glCheckError("setting LUT sampler uniforms")
+            if (lut == null) {
+                return
+            }
             val textureId = lutTextures.getOrPut(path) {
                 val maxSize = IntArray(1)
                 GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxSize, 0)
@@ -1608,7 +1615,6 @@ internal class VideoExporter(
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 2)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
             glCheckError("binding the LUT texture")
-            optionalUniform(program, "uLut")?.let { GLES20.glUniform1i(it, 2) }
             optionalUniform(program, "uLutSize")?.let { GLES20.glUniform1f(it, lut.size.toFloat()) }
             optionalUniform(program, "uDomainMin")?.let { GLES20.glUniform3fv(it, 1, lut.domainMin, 0) }
             optionalUniform(program, "uDomainMax")?.let { GLES20.glUniform3fv(it, 1, lut.domainMax, 0) }
@@ -1704,6 +1710,15 @@ internal class VideoExporter(
                 GLES20.glEnableVertexAttribArray(local)
                 GLES20.glVertexAttribPointer(local, 2, GLES20.GL_FLOAT, false, 24, vertexBuffer)
                 glCheckError("setting the local-coordinate vertex attribute")
+            }
+            if (validatedPrograms.add(program)) {
+                GLES20.glValidateProgram(program)
+                glCheckError("validating the geometry shader program")
+                val status = IntArray(1)
+                GLES20.glGetProgramiv(program, GLES20.GL_VALIDATE_STATUS, status, 0)
+                check(status[0] == GLES20.GL_TRUE) {
+                    "Unable to validate OpenGL geometry program $program: ${GLES20.glGetProgramInfoLog(program)}"
+                }
             }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             glCheckError("drawing geometry")
