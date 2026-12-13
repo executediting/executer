@@ -20,6 +20,7 @@ import android.opengl.EGLExt
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Build
@@ -36,7 +37,6 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -193,6 +193,7 @@ internal class VideoExporter(
             val overlay = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val overlayCanvas = Canvas(overlay)
             try {
+                var renderedARollFrames = 0L
                 for (frame in 0 until frameCount) {
                     val time = frame.toDouble() / fps
                     renderer.beginFrame()
@@ -207,6 +208,7 @@ internal class VideoExporter(
                         }
                         if (decoder.renderAt((sourceTime * 1_000_000).toLong())) {
                             renderer.drawVideo(decoder, clip, time)
+                            if (clip.type == "aroll") renderedARollFrames++
                         }
                     }
                     val adjustments = allClips.filter { it.type == "adj" && time >= it.start && time < it.end }
@@ -218,6 +220,11 @@ internal class VideoExporter(
                     renderer.finish(frame * 1_000_000_000L / fps)
                     drainVideoEncoder(encoder, muxer, muxState, endOfStream = false)
                     onProgress(0.82 * (frame + 1).toDouble() / frameCount)
+                }
+                if (allClips.any { it.type == "aroll" } && renderedARollFrames == 0L) {
+                    val message = "No A-roll video frames could be decoded for export."
+                    Log.e("VideoExporter", message)
+                    throw IllegalStateException(message)
                 }
             } finally {
                 overlay.recycle()
@@ -490,7 +497,9 @@ internal class VideoExporter(
         private var outputSurface: Surface? = null
         private var texture: SurfaceTexture? = null
         private val callbackThread = HandlerThread("executer-frame-${clip.start.toLong()}").apply { start() }
-        @Volatile private var frameLatch = CountDownLatch(1)
+        private val frameLock = Object()
+        private var frameAvailable = false
+        private val eglThread = Thread.currentThread()
         private var inputDone = false
         private var outputDone = false
         private var pendingIndex = -1
@@ -503,7 +512,7 @@ internal class VideoExporter(
         private var sourceStartUs = requestedSourceStartUs
         private var sourceEndUs = requestedSourceStartUs + requestedSourceSpanUs
         private var sourceStartWasClamped = false
-        val textureMatrix = FloatArray(16)
+        val textureMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
         var videoWidth: Int = 0
             private set
         var videoHeight: Int = 0
@@ -538,7 +547,12 @@ internal class VideoExporter(
                 videoHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
                 texture = SurfaceTexture(textureId).apply {
                     setDefaultBufferSize(videoWidth, videoHeight)
-                    setOnFrameAvailableListener({ frameLatch.countDown() }, Handler(callbackThread.looper))
+                    setOnFrameAvailableListener({
+                        synchronized(frameLock) {
+                            frameAvailable = true
+                            frameLock.notifyAll()
+                        }
+                    }, Handler(callbackThread.looper))
                 }
                 outputSurface = Surface(texture)
                 decoder = MediaCodec.createDecoderByType(mime)
@@ -557,7 +571,19 @@ internal class VideoExporter(
             var attempts = 0
             while (attempts++ < 10_000) {
                 if (pendingIndex >= 0) {
-                    if (pendingTimeUs > boundedTargetUs) return currentTimeUs != Long.MIN_VALUE
+                    if (pendingTimeUs > boundedTargetUs) {
+                        val currentDistance = if (currentTimeUs == Long.MIN_VALUE) {
+                            Long.MAX_VALUE
+                        } else {
+                            kotlin.math.abs(currentTimeUs - boundedTargetUs)
+                        }
+                        if (shouldRenderPending() &&
+                            (currentTimeUs == Long.MIN_VALUE || pendingTimeUs - boundedTargetUs < currentDistance)
+                        ) {
+                            releasePending(codec, render = true)
+                        }
+                        return currentTimeUs != Long.MIN_VALUE
+                    }
                     releasePending(codec, render = shouldRenderPending())
                     continue
                 }
@@ -617,10 +643,22 @@ internal class VideoExporter(
             val flags = pendingFlags
             pendingIndex = -1
             if (render) {
-                val latch = CountDownLatch(1)
-                frameLatch = latch
+                synchronized(frameLock) { frameAvailable = false }
                 codec.releaseOutputBuffer(index, true)
-                check(latch.await(2, TimeUnit.SECONDS)) { "Timed out waiting for a decoded video frame." }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                synchronized(frameLock) {
+                    while (!frameAvailable) {
+                        val remaining = deadline - System.nanoTime()
+                        check(remaining > 0) {
+                            "Timed out waiting for decoded video frame at ${pts}us in '${clip.string("label", clip.path)}'."
+                        }
+                        TimeUnit.NANOSECONDS.timedWait(frameLock, remaining)
+                    }
+                    frameAvailable = false
+                }
+                check(Thread.currentThread() === eglThread) {
+                    "SurfaceTexture frames must be updated on the EGL rendering thread."
+                }
                 val surfaceTexture = texture ?: error("Video decoder SurfaceTexture was released.")
                 surfaceTexture.updateTexImage()
                 surfaceTexture.getTransformMatrix(textureMatrix)
@@ -1081,6 +1119,8 @@ internal class VideoExporter(
             check(EGL14.eglMakeCurrent(display, windowSurface, windowSurface, eglContext)) {
                 "Unable to activate EGL encoder surface."
             }
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
             videoProgram = createProgram(VERTEX_SHADER, VIDEO_SHADER)
             filterProgram = createProgram(VERTEX_SHADER, FILTER_SHADER)
             overlayProgram = createProgram(VERTEX_SHADER, OVERLAY_SHADER)
@@ -1107,6 +1147,8 @@ internal class VideoExporter(
             GLES20.glViewport(0, 0, width, height)
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         }
@@ -1202,13 +1244,13 @@ internal class VideoExporter(
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
             GLES20.glUseProgram(videoProgram)
-            val textureMatrixLocation = GLES20.glGetUniformLocation(videoProgram, "uTextureMatrix")
+            val textureMatrixLocation = requiredUniform(videoProgram, "uTextureMatrix")
             GLES20.glUniformMatrix4fv(textureMatrixLocation, 1, false, decoder.textureMatrix, 0)
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(videoProgram, "uAlpha"), alpha.toFloat().coerceIn(0f, 1f))
+            GLES20.glUniform1f(requiredUniform(videoProgram, "uAlpha"), alpha.toFloat().coerceIn(0f, 1f))
             GLES20.glUniform1f(GLES20.glGetUniformLocation(videoProgram, "uCircle"), if (layout == "pip-circle") 1f else 0f)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, decoder.textureId)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(videoProgram, "uVideo"), 0)
+            GLES20.glUniform1i(requiredUniform(videoProgram, "uVideo"), 0)
             setGradeUniforms(videoProgram, clip)
             val lutPath = clip.string("lutPath")
             bindLut(videoProgram, lutPath)
@@ -1282,7 +1324,9 @@ internal class VideoExporter(
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targets[currentTarget].texture)
             GLES20.glUniform1i(GLES20.glGetUniformLocation(overlayProgram, "uTexture"), 0)
             drawGeometry(overlayProgram, fullscreenCorners(), TEX_FLIPPED)
-            EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)
+            check(EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNs)) {
+                "Unable to set EGL presentation timestamp."
+            }
             check(EGL14.eglSwapBuffers(display, windowSurface)) { "Unable to write encoded video frame." }
         }
 
@@ -1311,9 +1355,9 @@ internal class VideoExporter(
         }
 
         private fun setGradeUniforms(program: Int, clip: Clip) {
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uBrightness"), clip.number("brightness", 0.0).toFloat())
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uContrast"), clip.number("contrast", 1.0).toFloat())
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uSaturation"), clip.number("saturation", 1.0).toFloat())
+            GLES20.glUniform1f(requiredUniform(program, "uBrightness"), clip.number("brightness", 0.0).toFloat())
+            GLES20.glUniform1f(requiredUniform(program, "uContrast"), clip.number("contrast", 1.0).toFloat())
+            GLES20.glUniform1f(requiredUniform(program, "uSaturation"), clip.number("saturation", 1.0).toFloat())
             GLES20.glUniform1i(
                 GLES20.glGetUniformLocation(program, "uBuiltinGrade"),
                 when (clip.string("lutPath").lowercase()) {
@@ -1449,29 +1493,51 @@ internal class VideoExporter(
 
         private fun createProgram(vertexSource: String, fragmentSource: String): Int {
             val vertex = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
-            val fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
-            val program = GLES20.glCreateProgram()
-            GLES20.glAttachShader(program, vertex)
-            GLES20.glAttachShader(program, fragment)
-            GLES20.glLinkProgram(program)
-            GLES20.glDeleteShader(vertex)
-            GLES20.glDeleteShader(fragment)
-            val status = IntArray(1)
-            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0)
-            check(status[0] == GLES20.GL_TRUE) { "Unable to link an OpenGL compositor shader." }
-            return program
+            var fragment = 0
+            var program = 0
+            try {
+                fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+                program = GLES20.glCreateProgram()
+                check(program != 0) { "Unable to create an OpenGL shader program." }
+                GLES20.glAttachShader(program, vertex)
+                GLES20.glAttachShader(program, fragment)
+                GLES20.glLinkProgram(program)
+                val status = IntArray(1)
+                GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0)
+                if (status[0] != GLES20.GL_TRUE) {
+                    throw RuntimeException(
+                        "Unable to link an OpenGL compositor shader: ${GLES20.glGetProgramInfoLog(program)}",
+                    )
+                }
+                return program
+            } catch (error: Exception) {
+                if (program != 0) GLES20.glDeleteProgram(program)
+                throw error
+            } finally {
+                GLES20.glDeleteShader(vertex)
+                if (fragment != 0) GLES20.glDeleteShader(fragment)
+            }
         }
 
         private fun compileShader(type: Int, source: String): Int {
             val shader = GLES20.glCreateShader(type)
+            if (shader == 0) throw RuntimeException("Unable to create an OpenGL shader (type $type).")
             GLES20.glShaderSource(shader, source)
             GLES20.glCompileShader(shader)
             val status = IntArray(1)
             GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
-            check(status[0] == GLES20.GL_TRUE) {
-                "Unable to compile an OpenGL compositor shader: ${GLES20.glGetShaderInfoLog(shader)}"
+            if (status[0] != GLES20.GL_TRUE) {
+                val infoLog = GLES20.glGetShaderInfoLog(shader)
+                GLES20.glDeleteShader(shader)
+                throw RuntimeException("Unable to compile an OpenGL compositor shader: $infoLog")
             }
             return shader
+        }
+
+        private fun requiredUniform(program: Int, name: String): Int {
+            val location = GLES20.glGetUniformLocation(program, name)
+            check(location >= 0) { "Required OpenGL uniform '$name' is unavailable in program $program." }
+            return location
         }
 
         companion object {
@@ -1534,8 +1600,7 @@ internal class VideoExporter(
                     return c;
                 }
             """
-            private val VIDEO_SHADER = """
-                #extension GL_OES_EGL_image_external : require
+            private val VIDEO_SHADER = """#extension GL_OES_EGL_image_external : require
                 precision highp float;
                 varying vec2 vTexCoord;
                 varying vec2 vLocal;
