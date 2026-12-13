@@ -882,7 +882,7 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
-                        color: Colors.black65,
+                        color: Colors.black.withValues(alpha: 0.65),
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
