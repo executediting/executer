@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import androidx.core.content.FileProvider
 import java.io.File
@@ -25,11 +26,24 @@ import kotlin.random.Random
 
 class MainActivity : FlutterActivity() {
     private val channelName = "executer_pro/media"
+    private val exportProgressChannelName = "executer_pro/export_progress"
     private var mediaPlayer: MediaPlayer? = null
     @Volatile private var stopSynth = false
+    @Volatile private var exportProgressSink: EventChannel.EventSink? = null
+    @Volatile private var exportInProgress = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, exportProgressChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    exportProgressSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    exportProgressSink = null
+                }
+            })
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -71,6 +85,37 @@ class MainActivity : FlutterActivity() {
                     "stopAudio" -> {
                         stopAllAudio()
                         result.success(true)
+                    }
+                    "exportProject" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val config = call.arguments as? Map<String, Any?>
+                        if (config == null) {
+                            result.error("INVALID_EXPORT", "An export configuration is required.", null)
+                        } else if (exportInProgress) {
+                            result.error("EXPORT_BUSY", "An export is already in progress.", null)
+                        } else {
+                            exportInProgress = true
+                            thread(name = "executer-video-export") {
+                                try {
+                                    val path = VideoExporter(this) { progress ->
+                                        runOnUiThread { exportProgressSink?.success(progress) }
+                                    }.export(config)
+                                    runOnUiThread {
+                                        exportInProgress = false
+                                        result.success(path)
+                                    }
+                                } catch (error: Exception) {
+                                    runOnUiThread {
+                                        exportInProgress = false
+                                        result.error(
+                                            "EXPORT_FAILED",
+                                            error.message ?: "The MP4 export failed.",
+                                            null,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                     else -> result.notImplemented()
                 }

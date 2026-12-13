@@ -57,6 +57,15 @@ jobs:
                   m = re.sub(r'(<manifest\b[^>]*>)', r'\1\n    <uses-permission android:name="android.permission.INTERNET" />', m, count=1)
               if "android.permission.REQUEST_INSTALL_PACKAGES" not in m:
                   m = re.sub(r'(<manifest\b[^>]*>)', r'\1\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />', m, count=1)
+              media_permissions = [
+                  '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
+                  '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
+                  '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
+              ]
+              for permission in media_permissions:
+                  permission_name = re.search(r'android:name="([^"]+)"', permission).group(1)
+                  if permission_name not in m:
+                      m = re.sub(r'(<manifest\b[^>]*>)', r'\1\n    ' + permission, m, count=1)
               if "androidx.core.content.FileProvider" not in m:
                   provider = """        <provider
                       android:name="androidx.core.content.FileProvider"
@@ -123,6 +132,7 @@ jobs:
           cp ../android_override/file_paths.xml android/app/src/main/res/xml/file_paths.xml
           mkdir -p android/app/src/main/kotlin/com/executor/studio
           cp ../android_override/MainActivity.kt android/app/src/main/kotlin/com/executor/studio/MainActivity.kt
+          cp ../android_override/VideoExporter.kt android/app/src/main/kotlin/com/executor/studio/VideoExporter.kt
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cmake -S ../engine_cpp -B ../build_android \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/26.3.11579264/build/cmake/android.toolchain.cmake \

@@ -786,7 +786,7 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
             FilledButton(
               style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
-              onPressed: () {
+              onPressed: () async {
                 setState(() {
                   _proj.exportResolution = res;
                   _proj.exportFps = fps;
@@ -795,12 +795,12 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                 });
                 _saveProject();
                 Navigator.pop(ctx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      'Export queued: ${VideoProject.resLabel(res)} @ ${fps}fps • ${bitrate}Mbps (${codec.name.toUpperCase()})',
-                    ),
-                  ),
+                if (!mounted) return;
+                await _runProjectExport(
+                  resolution: res,
+                  fps: fps,
+                  bitrateMbps: bitrate,
+                  codec: codec,
                 );
               },
               child: const Text('Export MP4'),
@@ -809,6 +809,122 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
         ),
       ),
     );
+  }
+
+  Future<void> _runProjectExport({
+    required ExportResolution resolution,
+    required int fps,
+    required int bitrateMbps,
+    required ExportCodec codec,
+  }) async {
+    if (!Platform.isAndroid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Native MP4 export is currently available on Android.')),
+      );
+      return;
+    }
+
+    final baseHeight = switch (resolution) {
+      ExportResolution.p720 => 720,
+      ExportResolution.p1080 => 1080,
+      ExportResolution.p1440_2k => 1440,
+      ExportResolution.p2160_4k => 2160,
+    };
+    final aspect = _aspectValue(_proj.aspectRatio);
+    final height = aspect < 1 ? baseHeight / aspect : baseHeight.toDouble();
+    final width = aspect < 1 ? baseHeight.toDouble() : baseHeight * aspect;
+    final outputWidth = (width.round() ~/ 2) * 2;
+    final outputHeight = (height.round() ~/ 2) * 2;
+    final safeTitle = _proj.title.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    final outputName =
+        '${safeTitle}_${DateTime.now().millisecondsSinceEpoch}.mp4';
+
+    var progress = 0.0;
+    var complete = false;
+    String? savedPath;
+    String? exportError;
+    StateSetter? updateDialog;
+    final progressSubscription = NativeMedia.exportProgressStream.listen(
+      (value) {
+        progress = value;
+        updateDialog?.call(() {});
+      },
+      onError: (Object error) {
+        exportError = error.toString();
+        complete = true;
+        updateDialog?.call(() {});
+      },
+    );
+    final exportFuture = NativeMedia.exportProject({
+      'outputPath': outputName,
+      'width': outputWidth,
+      'height': outputHeight,
+      'fps': fps,
+      'bitrateBps': bitrateMbps * 1000000,
+      'codec': codec.name,
+      'aspectRatio': _proj.aspectRatio,
+      'clips': _proj.clips.map((clip) => clip.toJson()).toList(),
+    }).then<void>((path) {
+      savedPath = path;
+      progress = 1.0;
+      complete = true;
+      updateDialog?.call(() {});
+    }).catchError((Object error) {
+      exportError = error.toString();
+      complete = true;
+      updateDialog?.call(() {});
+    });
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          updateDialog = setDialogState;
+          final percent = (progress * 100).round();
+          return AlertDialog(
+            backgroundColor: const Color(0xFF151822),
+            title: Text(complete ? (exportError == null ? 'Export complete' : 'Export failed') : 'Exporting MP4'),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${outputWidth}x$outputHeight • ${fps}fps • $bitrateMbps Mbps • ${codec.name.toUpperCase()}',
+                    style: const TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                  const SizedBox(height: 18),
+                  LinearProgressIndicator(value: progress),
+                  const SizedBox(height: 8),
+                  Text('$percent%', style: const TextStyle(color: Colors.white70)),
+                  if (savedPath != null) ...[
+                    const SizedBox(height: 12),
+                    const Text('Saved to Gallery:', style: TextStyle(fontWeight: FontWeight.w600)),
+                    SelectableText(savedPath!, style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 12)),
+                  ],
+                  if (exportError != null) ...[
+                    const SizedBox(height: 12),
+                    SelectableText(exportError!, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              if (complete)
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Close'),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+    updateDialog = null;
+    await progressSubscription.cancel();
+    await exportFuture;
   }
 
   String _fmtTime(double sec) {
