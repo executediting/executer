@@ -1,4 +1,4 @@
-# Executor Studio v2 (Next-Gen Native Engine + Flutter UI)
+# Executer Pro (Next-Gen Native Engine + Flutter UI)
 
 10x faster, offline-first, multi-project video editor for **Android** and **Desktop (Windows / macOS / Linux)**.
 

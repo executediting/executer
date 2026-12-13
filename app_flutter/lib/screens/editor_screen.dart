@@ -1,22 +1,27 @@
+import 'dart:async';
+import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import '../data/animations_catalog.dart';
+import '../data/audio_catalog.dart';
+import '../data/text_catalog.dart';
+import '../data/transitions_catalog.dart';
 import '../models/project_model.dart';
 import '../models/workspace_layout.dart';
 import '../services/engine_ffi.dart';
 import '../services/project_store.dart';
+import '../widgets/preview_cards.dart';
 
 class EditorScreen extends StatefulWidget {
   final VideoProject project;
   final ProjectStore store;
-  final EngineBridge engine;
-  final DeviceProfile profile;
+  final DeviceProfileSnap? hardware;
 
   const EditorScreen({
     super.key,
     required this.project,
     required this.store,
-    required this.engine,
-    required this.profile,
+    this.hardware,
   });
 
   @override
@@ -24,383 +29,1814 @@ class EditorScreen extends StatefulWidget {
 }
 
 class _EditorScreenState extends State<EditorScreen> {
-  final WorkspaceLayoutStore _wsStore = WorkspaceLayoutStore();
-  List<DesktopWorkspaceLayout> _layouts = DesktopWorkspaceLayout.defaults();
-  late DesktopWorkspaceLayout _ws;
-  TimelineClip? _selected;
+  late VideoProject _proj;
+  late List<WorkspaceLayout> _layouts;
+  late WorkspaceLayout _activeLayout;
+
+  double _playhead = 0.0;
+  bool _playing = false;
+  Timer? _playTimer;
+  bool _fullscreenPreview = false;
+
+  String? _selectedClipId;
+  bool _applyToAdjLayer = false; // Toggle: Direct Clip vs + Adjustment Layer
+
+  // Bottom dock active sheet on Phone ('none', 'edit', 'audio', 'text', 'animation', 'transitions', 'ratio', 'luts', 'ai')
+  String _mobileSheet = 'none';
+  // Left panel tab on Desktop
+  int _desktopLeftTab = 0;
+
+  // Undo / Redo stacks (JSON snapshots of clips)
+  final List<List<Map<String, dynamic>>> _undoStack = [];
+  final List<List<Map<String, dynamic>>> _redoStack = [];
+
+  // Filter states for 100+ catalogs
+  String _trCategory = 'All';
+  AnimationPhase _animPhase = AnimationPhase.inAnim;
+  String _animCategory = 'All';
+  bool _audioIsSfx = false;
+  String _audioCategory = 'All';
+  String _audioQuery = '';
+  int _textTab = 0; // 0: Fonts(103), 1: Styles(105), 2: Animations(105)
+  String _fontCategory = 'All';
+  String _styleCategory = 'All';
+  String _textAnimPhase = 'In';
+
+  final List<PluginItem> _plugins = [
+    const PluginItem(id: 'lut_1', name: 'Teal & Orange Cinema', kind: PluginKind.cubeLut, path: 'builtin://teal_orange.cube'),
+    const PluginItem(id: 'lut_2', name: 'Warm Kodak 2383', kind: PluginKind.cubeLut, path: 'builtin://kodak_2383.cube'),
+    const PluginItem(id: 'isf_1', name: 'Chromatic Glow (ISF)', kind: PluginKind.isfShader, path: 'builtin://glow.fs'),
+    const PluginItem(id: 'ofx_1', name: 'OpenFX Colorist (Desktop)', kind: PluginKind.ofxDesktop, path: 'desktop://ofx', desktopOnly: true),
+    const PluginItem(id: 'vst_1', name: 'VST3 Voice Limiter (Desktop)', kind: PluginKind.vst3Desktop, path: 'desktop://vst3', desktopOnly: true),
+  ];
+
+  bool get _isDesktop =>
+      (widget.hardware?.isDesktop ?? false) || MediaQuery.of(context).size.width >= 900;
 
   @override
   void initState() {
     super.initState();
-    _ws = _layouts.first;
-    _loadWorkspaces();
+    _proj = widget.project;
+    _layouts = WorkspaceLayout.builtInPresets();
+    _activeLayout = _layouts.first;
+    _loadSavedLayouts();
+    if (_proj.clips.isNotEmpty) {
+      _selectedClipId = _proj.clips.first.id;
+    }
+    EngineFfi.instance.openProject(_proj.id, '${widget.store.rootPath}/${_proj.id}.json');
   }
 
-  Future<void> _loadWorkspaces() async {
-    final loaded = await _wsStore.loadAll();
-    if (mounted && loaded.isNotEmpty) {
-      setState(() {
-        _layouts = loaded;
-        _ws = loaded.first;
+  @override
+  void dispose() {
+    _playTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadSavedLayouts() async {
+    final saved = await widget.store.loadLayouts();
+    if (!mounted || saved.isEmpty) return;
+    setState(() {
+      _layouts = [...WorkspaceLayout.builtInPresets(), ...saved];
+    });
+  }
+
+  void _pushUndo() {
+    _undoStack.add(_proj.clips.map((c) => c.toJson()).toList());
+    if (_undoStack.length > 30) _undoStack.removeAt(0);
+    _redoStack.clear();
+  }
+
+  void _undo() {
+    if (_undoStack.isEmpty) return;
+    _redoStack.add(_proj.clips.map((c) => c.toJson()).toList());
+    final snap = _undoStack.removeLast();
+    setState(() {
+      _proj.clips = snap.map((m) => TimelineClip.fromJson(m)).toList();
+    });
+    _saveProject();
+  }
+
+  void _redo() {
+    if (_redoStack.isEmpty) return;
+    _undoStack.add(_proj.clips.map((c) => c.toJson()).toList());
+    final snap = _redoStack.removeLast();
+    setState(() {
+      _proj.clips = snap.map((m) => TimelineClip.fromJson(m)).toList();
+    });
+    _saveProject();
+  }
+
+  Future<void> _saveProject() async {
+    _proj.updatedAt = DateTime.now();
+    await widget.store.save(_proj);
+  }
+
+  TimelineClip? get _selectedClip {
+    if (_selectedClipId == null) return null;
+    for (final c in _proj.clips) {
+      if (c.id == _selectedClipId) return c;
+    }
+    return null;
+  }
+
+  TimelineClip _ensureTargetClipOrAdjLayer() {
+    if (_applyToAdjLayer) {
+      final existingAdj = _proj.clips.where((c) => c.trackType == 'adj' && _playhead >= c.start && _playhead <= c.end).toList();
+      if (existingAdj.isNotEmpty) return existingAdj.first;
+      final dur = math.max(5.0, _proj.durationSec > 0 ? _proj.durationSec : 10.0);
+      final adj = TimelineClip(
+        id: 'adj_${DateTime.now().microsecondsSinceEpoch}',
+        trackType: 'adj',
+        mediaUri: 'adj://layer',
+        label: 'Adjustment Layer',
+        start: 0.0,
+        end: dur,
+      );
+      _proj.clips.add(adj);
+      _selectedClipId = adj.id;
+      return adj;
+    }
+    final sel = _selectedClip;
+    if (sel != null) return sel;
+    if (_proj.clips.isNotEmpty) {
+      _selectedClipId = _proj.clips.first.id;
+      return _proj.clips.first;
+    }
+    final fallback = TimelineClip(
+      id: 'adj_${DateTime.now().microsecondsSinceEpoch}',
+      trackType: 'adj',
+      mediaUri: 'adj://layer',
+      label: 'Adjustment Layer',
+      start: 0.0,
+      end: 10.0,
+    );
+    _proj.clips.add(fallback);
+    _selectedClipId = fallback.id;
+    return fallback;
+  }
+
+  void _togglePlay() {
+    if (_playing) {
+      _playTimer?.cancel();
+      setState(() => _playing = false);
+    } else {
+      final total = math.max(10.0, _proj.durationSec);
+      setState(() => _playing = true);
+      _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
+        if (!mounted) return;
+        setState(() {
+          _playhead += 0.033;
+          if (_playhead >= total) _playhead = 0.0;
+        });
       });
     }
   }
 
-  Future<void> _save() async {
-    final path = await widget.store.saveProject(widget.project);
-    widget.engine.openProject(widget.project.id, path);
+  Future<void> _importMedia(String trackType) async {
+    final res = await FilePicker.platform.pickFiles(
+      type: trackType == 'bgm' || trackType == 'sfx' ? FileType.audio : FileType.video,
+      allowMultiple: true,
+    );
+    if (res == null || res.files.isEmpty) return;
+    _pushUndo();
+    double cursor = _proj.clips.where((c) => c.trackType == trackType).fold(0.0, (m, c) => c.end > m ? c.end : m);
+    for (final f in res.files) {
+      if (f.path == null) continue;
+      final c = TimelineClip(
+        id: 'clip_${DateTime.now().microsecondsSinceEpoch}_${_proj.clips.length}',
+        trackType: trackType,
+        mediaUri: f.path!,
+        label: f.name,
+        start: cursor,
+        end: cursor + 10.0,
+        layout: trackType == 'broll' ? 'pip' : 'fullscreen',
+      );
+      _proj.clips.add(c);
+      _selectedClipId = c.id;
+      cursor += 10.0;
+    }
+    setState(() {});
+    await _saveProject();
   }
 
-  Future<void> _saveCustomWorkspace() async {
-    final ctrl = TextEditingController(text: '${_ws.name} Custom');
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF141A28),
-        title: const Text('Save Workspace Layout'),
-        content: TextField(controller: ctrl, decoration: const InputDecoration(labelText: 'Workspace Name')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('Save')),
-        ],
-      ),
+  void _splitAtPlayhead() {
+    final target = _selectedClip;
+    if (target == null) return;
+    if (_playhead <= target.start + 0.2 || _playhead >= target.end - 0.2) return;
+    _pushUndo();
+    final origEnd = target.end;
+    target.end = _playhead;
+    final second = TimelineClip(
+      id: 'clip_${DateTime.now().microsecondsSinceEpoch}',
+      trackType: target.trackType,
+      mediaUri: target.mediaUri,
+      label: '${target.label} (2)',
+      start: _playhead,
+      end: origEnd,
+      inPoint: target.inPoint + (_playhead - target.start),
+      volume: target.volume,
+      speed: target.speed,
+      layout: target.layout,
+      lutPath: target.lutPath,
+      origin: target.origin,
     );
-    if (name == null || name.isEmpty) return;
-    final saved = _ws.copyWith(name: name);
+    _proj.clips.add(second);
+    _selectedClipId = second.id;
+    setState(() {});
+    _saveProject();
+  }
+
+  void _addAudioLibraryItem(AudioLibraryItem item) {
+    _pushUndo();
+    final track = item.isSfx ? 'sfx' : 'bgm';
+    final clip = TimelineClip(
+      id: 'aud_${DateTime.now().microsecondsSinceEpoch}',
+      trackType: track,
+      mediaUri: 'library://${item.id}',
+      label: item.title,
+      start: _playhead,
+      end: _playhead + item.durationSec.toDouble(),
+      volume: item.isSfx ? 0.9 : 0.45,
+    );
     setState(() {
-      _layouts.removeWhere((l) => l.name == name);
-      _layouts.add(saved);
-      _ws = saved;
+      _proj.clips.add(clip);
+      _selectedClipId = clip.id;
     });
-    await _wsStore.saveAll(_layouts);
+    _saveProject();
+  }
+
+  void _addTextClip({String text = 'New Title'}) {
+    _pushUndo();
+    final clip = TimelineClip(
+      id: 'txt_${DateTime.now().microsecondsSinceEpoch}',
+      trackType: 'text',
+      mediaUri: 'text://inline',
+      label: text,
+      textContent: text,
+      start: _playhead,
+      end: _playhead + 3.0,
+    );
+    setState(() {
+      _proj.clips.add(clip);
+      _selectedClipId = clip.id;
+    });
+    _saveProject();
+  }
+
+  Future<void> _importPluginFile() async {
+    final res = await FilePicker.platform.pickFiles();
+    if (res == null || res.files.isEmpty || res.files.first.path == null) return;
+    final p = res.files.first;
+    final ext = (p.extension ?? '').toLowerCase();
+    final kind = ext == 'cube'
+        ? PluginKind.cubeLut
+        : (ext == 'fs'
+            ? PluginKind.isfShader
+            : (ext == 'json'
+                ? PluginKind.lottie
+                : (ext == 'ofx'
+                    ? PluginKind.ofxDesktop
+                    : (ext == 'vst3' ? PluginKind.vst3Desktop : PluginKind.glTransition))));
+    EngineFfi.instance.registerPlugin(kind.name, p.path!);
+    setState(() {
+      _plugins.add(PluginItem(
+        id: 'plug_${DateTime.now().millisecondsSinceEpoch}',
+        name: p.name,
+        kind: kind,
+        path: p.path!,
+        desktopOnly: kind == PluginKind.ofxDesktop || kind == PluginKind.vst3Desktop,
+      ));
+    });
   }
 
   Future<void> _openExportDialog() async {
-    final proj = widget.project;
-    final prof = widget.profile;
-    await showDialog<void>(
+    var res = _proj.exportResolution;
+    var fps = _proj.exportFps;
+    var bitrate = _proj.exportBitrateMbps;
+    var codec = _proj.exportCodec;
+    final supports2k = widget.hardware?.supports2k ?? _isDesktop;
+    final supports4k = widget.hardware?.supports4k ?? _isDesktop;
+
+    await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
-          backgroundColor: const Color(0xFF121722),
-          title: const Text('Export Settings'),
-          content: SizedBox(
-            width: 360,
+          backgroundColor: const Color(0xFF151822),
+          title: const Text('Export Video', style: TextStyle(fontWeight: FontWeight.w700)),
+          content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Resolution (1080p Default)', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                DropdownButton<ExportResolution>(
-                  isExpanded: true,
-                  value: proj.exportResolution,
-                  items: [
-                    const DropdownMenuItem(value: ExportResolution.p720, child: Text('720p HD (Fast Web)')),
-                    const DropdownMenuItem(value: ExportResolution.p1080, child: Text('1080p Full HD (Default)')),
-                    if (prof.isDesktop)
-                      DropdownMenuItem(value: ExportResolution.p1440_2k, child: Text('2K 1440p (${prof.supports2k ? "GPU Fast ✓" : "Heavy"})')),
-                    if (prof.isDesktop)
-                      DropdownMenuItem(value: ExportResolution.p2160_4k, child: Text('4K 2160p (${prof.supports4k ? "GPU Fast ✓" : "Slow"})')),
-                  ],
-                  onChanged: (v) => setDlg(() => proj.exportResolution = v ?? ExportResolution.p1080),
+                Text(
+                  'Default: 1080p • 30fps • ${_proj.aspectRatio}',
+                  style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 12, fontWeight: FontWeight.w600),
                 ),
-                const SizedBox(height: 10),
-                const Text('Frame Rate (FPS)', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                SegmentedButton<int>(
-                  segments: const [
-                    ButtonSegment(value: 24, label: Text('24 fps')),
-                    ButtonSegment(value: 30, label: Text('30 fps')),
-                    ButtonSegment(value: 60, label: Text('60 fps')),
-                  ],
-                  selected: {proj.exportFps},
-                  onSelectionChanged: (s) => setDlg(() => proj.exportFps = s.first),
+                const SizedBox(height: 12),
+                const Text('Resolution', style: TextStyle(fontSize: 12, color: Colors.white60)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: ExportResolution.values.map((r) {
+                    final enabled = r == ExportResolution.p720 ||
+                        r == ExportResolution.p1080 ||
+                        (r == ExportResolution.p1440_2k && supports2k) ||
+                        (r == ExportResolution.p2160_4k && supports4k);
+                    return ChoiceChip(
+                      label: Text(VideoProject.resLabel(r)),
+                      selected: res == r,
+                      onSelected: enabled ? (_) => setDlg(() => res = r) : null,
+                    );
+                  }).toList(),
                 ),
-                const SizedBox(height: 10),
-                Text('Bitrate: ${proj.exportBitrateMbps} Mbps', style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                const SizedBox(height: 12),
+                const Text('Frame Rate (FPS)', style: TextStyle(fontSize: 12, color: Colors.white60)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  children: [24, 30, 60].map((f) {
+                    return ChoiceChip(
+                      label: Text('$f fps'),
+                      selected: fps == f,
+                      onSelected: (_) => setDlg(() => fps = f),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 12),
+                Text('Bitrate: $bitrate Mbps', style: const TextStyle(fontSize: 12, color: Colors.white70)),
                 Slider(
+                  value: bitrate.toDouble(),
                   min: 4,
                   max: 80,
                   divisions: 19,
-                  value: proj.exportBitrateMbps.toDouble().clamp(4, 80),
-                  onChanged: (v) => setDlg(() => proj.exportBitrateMbps = v.round()),
+                  onChanged: (v) => setDlg(() => bitrate = v.round()),
                 ),
-                const Text('Codec', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                SegmentedButton<ExportCodec>(
-                  segments: const [
-                    ButtonSegment(value: ExportCodec.h264, label: Text('H.264 MP4')),
-                    ButtonSegment(value: ExportCodec.h265, label: Text('H.265 HEVC')),
-                  ],
-                  selected: {proj.exportCodec},
-                  onSelectionChanged: (s) => setDlg(() => proj.exportCodec = s.first),
+                const SizedBox(height: 6),
+                const Text('Codec', style: TextStyle(fontSize: 12, color: Colors.white60)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  children: ExportCodec.values.map((c) {
+                    return ChoiceChip(
+                      label: Text(c == ExportCodec.h264 ? 'H.264 (Fast)' : 'H.265 / HEVC'),
+                      selected: codec == c,
+                      onSelected: (_) => setDlg(() => codec = c),
+                    );
+                  }).toList(),
                 ),
               ],
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
             FilledButton(
-              onPressed: () async {
-                await _save();
-                if (!mounted) return;
+              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+              onPressed: () {
+                setState(() {
+                  _proj.exportResolution = res;
+                  _proj.exportFps = fps;
+                  _proj.exportBitrateMbps = bitrate;
+                  _proj.exportCodec = codec;
+                });
+                _saveProject();
                 Navigator.pop(ctx);
                 ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Exporting ${proj.exportResolution.name} @ ${proj.exportFps}fps · ${proj.exportBitrateMbps}Mbps (${proj.exportCodec.name.toUpperCase()})')),
+                  SnackBar(
+                    content: Text(
+                      'Export queued: ${VideoProject.resLabel(res)} @ ${fps}fps • ${bitrate}Mbps (${codec.name.toUpperCase()})',
+                    ),
+                  ),
                 );
               },
-              child: const Text('Start Export'),
+              child: const Text('Export MP4'),
             ),
           ],
         ),
       ),
     );
-    setState(() {});
   }
 
-  Future<void> _addClipManual(String trackType) async {
-    final res = await FilePicker.platform.pickFiles(
-      type: trackType == 'bgm' || trackType == 'sfx' ? FileType.audio : FileType.media,
-    );
-    if (res == null || res.files.isEmpty) return;
-    final f = res.files.first;
-    final start = widget.project.clips
-        .where((c) => c.trackType == trackType)
-        .fold<double>(0.0, (mx, c) => c.end > mx ? c.end : mx);
-    final clip = TimelineClip(
-      id: 'c_${DateTime.now().millisecondsSinceEpoch}',
-      trackType: trackType,
-      mediaUri: f.path ?? '',
-      label: f.name,
-      start: start,
-      end: start + 10.0,
-      origin: ClipOrigin.manual,
-    );
-    setState(() {
-      widget.project.clips.add(clip);
-      _selected = clip;
-    });
-    await _save();
+  String _fmtTime(double sec) {
+    final s = sec.clamp(0, 35999).floor();
+    final mm = (s ~/ 60).toString().padLeft(2, '0');
+    final ss = (s % 60).toString().padLeft(2, '0');
+    return '$mm:$ss';
   }
 
-  Widget _panelCard(String title, Widget child) => Container(
-        decoration: BoxDecoration(
-          color: const Color(0xFF121722),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: Colors.white.withOpacity(0.07)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.03),
-                border: Border(bottom: BorderSide(color: Colors.white.withOpacity(0.06))),
-              ),
-              child: Text(title, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white70)),
-            ),
-            Expanded(child: child),
-          ],
-        ),
-      );
+  double _aspectValue(String ratio) {
+    switch (ratio) {
+      case '16:9':
+        return 16 / 9;
+      case '1:1':
+        return 1.0;
+      case '4:5':
+        return 4 / 5;
+      case '21:9':
+        return 21 / 9;
+      case '9:16':
+      default:
+        return 9 / 16;
+    }
+  }
 
-  Widget _buildLibraryPanel() => _panelCard(
-        'MEDIA · TRANSITIONS · AUDIO · PLUGINS',
-        DefaultTabController(
-          length: 4,
-          initialIndex: _ws.activeLeftTab,
+  // ==================== BUILD ====================
+  @override
+  Widget build(BuildContext context) {
+    if (_fullscreenPreview) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: SafeArea(
           child: Column(
             children: [
-              const TabBar(
-                isScrollable: true,
-                labelStyle: TextStyle(fontSize: 11),
-                tabs: [Tab(text: 'Media'), Tab(text: 'Transitions'), Tab(text: 'Audio/SFX'), Tab(text: 'Plugins/LUT')],
+              Expanded(child: _buildPreviewCanvas()),
+              _buildTransportBar(),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0D0F14),
+      appBar: _isDesktop ? _buildDesktopHeader() : _buildMobileHeader(),
+      body: SafeArea(
+        child: _isDesktop ? _buildDesktopWorkspace() : _buildMobileCapCutLayout(),
+      ),
+    );
+  }
+
+  PreferredSizeWidget _buildMobileHeader() {
+    return AppBar(
+      backgroundColor: const Color(0xFF0D0F14),
+      elevation: 0,
+      titleSpacing: 0,
+      title: Row(
+        children: [
+          Flexible(
+            child: Text(
+              _proj.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1A1E29),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFF2B3142)),
+            ),
+            child: Text(
+              '${_proj.aspectRatio} • ${VideoProject.resLabel(_proj.exportResolution)}',
+              style: const TextStyle(fontSize: 11, color: Colors.white70, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        Padding(
+          padding: const EdgeInsets.only(right: 10, top: 8, bottom: 8),
+          child: FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF6D4AFF),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: _openExportDialog,
+            child: const Text('Export', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  PreferredSizeWidget _buildDesktopHeader() {
+    return AppBar(
+      backgroundColor: const Color(0xFF11141C),
+      elevation: 0,
+      title: Row(
+        children: [
+          Text(_proj.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          const SizedBox(width: 14),
+          ..._layouts.map((l) {
+            final sel = l.id == _activeLayout.id;
+            return Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: ChoiceChip(
+                label: Text(l.name, style: const TextStyle(fontSize: 12)),
+                selected: sel,
+                onSelected: (_) => setState(() => _activeLayout = l),
               ),
-              Expanded(
-                child: TabBarView(
-                  children: [
-                    ListView(padding: const EdgeInsets.all(8), children: [
-                      FilledButton.tonal(onPressed: () => _addClipManual('aroll'), child: const Text('+ Add A-Roll')),
+            );
+          }),
+          TextButton.icon(
+            onPressed: () async {
+              final custom = WorkspaceLayout(
+                id: 'lay_${DateTime.now().millisecondsSinceEpoch}',
+                name: 'Custom ${_layouts.length + 1}',
+                leftPanelRatio: _activeLayout.leftPanelRatio,
+                rightPanelRatio: _activeLayout.rightPanelRatio,
+                timelineHeightRatio: _activeLayout.timelineHeightRatio,
+              );
+              await widget.store.saveLayout(custom);
+              setState(() {
+                _layouts.add(custom);
+                _activeLayout = custom;
+              });
+            },
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('Save Layout', style: TextStyle(fontSize: 12)),
+          ),
+        ],
+      ),
+      actions: [
+        Center(
+          child: Padding(
+            padding: const EdgeInsets.only(right: 10),
+            child: Text(
+              '${_proj.aspectRatio} • ${VideoProject.resLabel(_proj.exportResolution)} ${_proj.exportFps}fps',
+              style: const TextStyle(fontSize: 12, color: Colors.white70),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(right: 14, top: 8, bottom: 8),
+          child: FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+            onPressed: _openExportDialog,
+            icon: const Icon(Icons.upload, size: 16),
+            label: const Text('Export'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ==================== CLEAN UNOBSTRUCTED PREVIEW + CONTROL BAR ====================
+  Widget _buildPreviewCanvas() {
+    final activeClips = _proj.clips.where((c) => _playhead >= c.start && _playhead <= c.end).toList();
+    final aroll = activeClips.where((c) => c.trackType == 'aroll').toList();
+    final adj = activeClips.where((c) => c.trackType == 'adj').toList();
+    final texts = activeClips.where((c) => c.trackType == 'text').toList();
+
+    return Container(
+      width: double.infinity,
+      color: const Color(0xFF090A0E),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Center(
+        child: AspectRatio(
+          aspectRatio: _aspectValue(_proj.aspectRatio),
+          child: Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF141822),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF232838)),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        aroll.isEmpty ? Icons.movie_creation_outlined : Icons.smart_display_rounded,
+                        size: 38,
+                        color: aroll.isEmpty ? Colors.white24 : const Color(0xFF7C5CFF),
+                      ),
                       const SizedBox(height: 6),
-                      FilledButton.tonal(onPressed: () => _addClipManual('broll'), child: const Text('+ Add B-Roll')),
-                    ]),
-                    GridView.count(
-                      crossAxisCount: 2,
-                      padding: const EdgeInsets.all(8),
+                      Text(
+                        aroll.isEmpty ? 'Tap + to add video (${_proj.aspectRatio})' : aroll.first.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, color: Colors.white70, fontWeight: FontWeight.w600),
+                      ),
+                      if (adj.isNotEmpty)
+                        Container(
+                          margin: const EdgeInsets.only(top: 4),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFD97706).withOpacity(0.25),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: const Color(0xFFF59E0B)),
+                          ),
+                          child: Text(
+                            'ADJ: ${adj.first.lutPath.isNotEmpty ? adj.first.lutPath.split('/').last : adj.first.inAnimation}',
+                            style: const TextStyle(fontSize: 10, color: Color(0xFFFCD34D)),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (texts.isNotEmpty)
+                  Align(
+                    alignment: const Alignment(0, 0.72),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        texts.first.textContent.isEmpty ? texts.first.label : texts.first.textContent,
+                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Control Bar strictly BELOW preview (zero overlay icons on video!)
+  Widget _buildTransportBar() {
+    final total = math.max(10.0, _proj.durationSec);
+    final sel = _selectedClip;
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: const BoxDecoration(
+        color: Color(0xFF10131A),
+        border: Border(
+          top: BorderSide(color: Color(0xFF1F2433)),
+          bottom: BorderSide(color: Color(0xFF1F2433)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Text(
+            '${_fmtTime(_playhead)} / ${_fmtTime(total)}',
+            style: const TextStyle(fontSize: 12, color: Colors.white70, fontFeatures: [FontFeature.tabularFigures()]),
+          ),
+          const Spacer(),
+          IconButton(
+            icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white, size: 26),
+            onPressed: _togglePlay,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+          ),
+          const Spacer(),
+          IconButton(
+            tooltip: 'Undo',
+            icon: Icon(Icons.undo_rounded, size: 20, color: _undoStack.isEmpty ? Colors.white24 : Colors.white),
+            onPressed: _undoStack.isEmpty ? null : _undo,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+          ),
+          IconButton(
+            tooltip: 'Redo',
+            icon: Icon(Icons.redo_rounded, size: 20, color: _redoStack.isEmpty ? Colors.white24 : Colors.white),
+            onPressed: _redoStack.isEmpty ? null : _redo,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+          ),
+          IconButton(
+            tooltip: 'Split',
+            icon: const Icon(Icons.content_cut_rounded, size: 19, color: Colors.white70),
+            onPressed: _splitAtPlayhead,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+          ),
+          IconButton(
+            tooltip: 'Mute Clip',
+            icon: Icon(
+              (sel?.muted ?? false) ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+              size: 19,
+              color: Colors.white70,
+            ),
+            onPressed: sel == null
+                ? null
+                : () {
+                    setState(() => sel.muted = !sel.muted);
+                    _saveProject();
+                  },
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+          ),
+          IconButton(
+            tooltip: 'Fullscreen',
+            icon: Icon(_fullscreenPreview ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, size: 21, color: Colors.white),
+            onPressed: () => setState(() => _fullscreenPreview = !_fullscreenPreview),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ==================== MOBILE CAPCUT LAYOUT ====================
+  Widget _buildMobileCapCutLayout() {
+    return Column(
+      children: [
+        Expanded(flex: _mobileSheet == 'none' ? 44 : 34, child: _buildPreviewCanvas()),
+        _buildTransportBar(),
+        Expanded(flex: _mobileSheet == 'none' ? 44 : 28, child: _buildTimeline()),
+        if (_mobileSheet != 'none') _buildMobileToolSheet(),
+        _buildMobileBottomDock(),
+      ],
+    );
+  }
+
+  Widget _buildMobileBottomDock() {
+    final items = [
+      ('edit', Icons.tune_rounded, 'Edit'),
+      ('audio', Icons.music_note_rounded, 'Audio'),
+      ('text', Icons.text_fields_rounded, 'Text'),
+      ('overlay', Icons.layers_rounded, 'Overlay'),
+      ('animation', Icons.animation_rounded, 'Animation'),
+      ('transitions', Icons.compare_rounded, 'Transitions'),
+      ('ratio', Icons.aspect_ratio_rounded, 'Ratio'),
+      ('luts', Icons.palette_rounded, 'LUT / FX'),
+      ('ai', Icons.auto_awesome_rounded, 'AI Studio'),
+    ];
+    return Container(
+      height: 62,
+      decoration: const BoxDecoration(
+        color: Color(0xFF0E1016),
+        border: Border(top: BorderSide(color: Color(0xFF1F2433))),
+      ),
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        itemCount: items.length,
+        itemBuilder: (_, i) {
+          final (key, icon, label) = items[i];
+          final active = _mobileSheet == key;
+          return InkWell(
+            onTap: () {
+              if (key == 'overlay') {
+                _importMedia('broll');
+                return;
+              }
+              setState(() => _mobileSheet = active ? 'none' : key);
+            },
+            child: Container(
+              width: 66,
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 21, color: active ? const Color(0xFFA78BFA) : Colors.white70),
+                  const SizedBox(height: 4),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: active ? const Color(0xFFA78BFA) : Colors.white60,
+                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildMobileToolSheet() {
+    return Container(
+      height: 235,
+      decoration: const BoxDecoration(
+        color: Color(0xFF141822),
+        border: Border(top: BorderSide(color: Color(0xFF282E40))),
+      ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              children: [
+                Text(
+                  _sheetTitle(_mobileSheet),
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                ),
+                const Spacer(),
+                if (_mobileSheet == 'animation' || _mobileSheet == 'luts' || _mobileSheet == 'edit')
+                  _buildApplyModeToggle(),
+                const SizedBox(width: 6),
+                InkWell(
+                  onTap: () => setState(() => _mobileSheet = 'none'),
+                  child: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+          Expanded(child: _buildToolPanelBody(_mobileSheet)),
+        ],
+      ),
+    );
+  }
+
+  String _sheetTitle(String k) {
+    switch (k) {
+      case 'edit':
+        return 'Edit Clip / Layer';
+      case 'audio':
+        return 'Music (104) & SFX (104)';
+      case 'text':
+        return 'Text, Fonts (103) & Styles (105)';
+      case 'animation':
+        return 'Clip Animations (108)';
+      case 'transitions':
+        return 'Transitions (112)';
+      case 'ratio':
+        return 'Aspect Ratio';
+      case 'luts':
+        return 'LUTs, Color & Plugins';
+      case 'ai':
+        return 'AI Studio (Unified Timeline)';
+      default:
+        return '';
+    }
+  }
+
+  Widget _buildApplyModeToggle() {
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0D0F14),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF2B3142)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _togglePill('Direct Clip', !_applyToAdjLayer, () => setState(() => _applyToAdjLayer = false)),
+          _togglePill('+ Adj Layer', _applyToAdjLayer, () => setState(() => _applyToAdjLayer = true)),
+        ],
+      ),
+    );
+  }
+
+  Widget _togglePill(String label, bool active, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: active ? const Color(0xFF6D4AFF) : Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: active ? Colors.white : Colors.white54),
+        ),
+      ),
+    );
+  }
+
+  // ==================== DESKTOP PREMIERE-STYLE WORKSPACE ====================
+  Widget _buildDesktopWorkspace() {
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final totalH = box.maxHeight;
+        final topH = totalH * (1.0 - _activeLayout.timelineHeightRatio);
+        final tlH = totalH * _activeLayout.timelineHeightRatio;
+        final leftW = box.maxWidth * _activeLayout.leftPanelRatio;
+        final rightW = box.maxWidth * _activeLayout.rightPanelRatio;
+        final centerW = math.max(240.0, box.maxWidth - leftW - rightW - 12);
+
+        return Column(
+          children: [
+            SizedBox(
+              height: topH - 6,
+              child: Row(
+                children: [
+                  SizedBox(width: leftW, child: _buildDesktopLeftPanel()),
+                  _buildVerticalSplitter((dx) {
+                    setState(() {
+                      _activeLayout = _activeLayout.copyWith(
+                        leftPanelRatio: (_activeLayout.leftPanelRatio + dx / box.maxWidth).clamp(0.16, 0.38),
+                      );
+                    });
+                  }),
+                  SizedBox(
+                    width: centerW,
+                    child: Column(
+                      children: [
+                        Expanded(child: _buildPreviewCanvas()),
+                        _buildTransportBar(),
+                      ],
+                    ),
+                  ),
+                  _buildVerticalSplitter((dx) {
+                    setState(() {
+                      _activeLayout = _activeLayout.copyWith(
+                        rightPanelRatio: (_activeLayout.rightPanelRatio - dx / box.maxWidth).clamp(0.16, 0.36),
+                      );
+                    });
+                  }),
+                  SizedBox(width: rightW, child: _buildDesktopInspector()),
+                ],
+              ),
+            ),
+            _buildHorizontalSplitter((dy) {
+              setState(() {
+                _activeLayout = _activeLayout.copyWith(
+                  timelineHeightRatio: (_activeLayout.timelineHeightRatio - dy / totalH).clamp(0.22, 0.55),
+                );
+              });
+            }),
+            SizedBox(height: tlH, child: _buildTimeline()),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildVerticalSplitter(void Function(double dx) onDrag) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      child: GestureDetector(
+        onHorizontalDragUpdate: (d) => onDrag(d.delta.dx),
+        child: Container(width: 6, color: const Color(0xFF1A1E29)),
+      ),
+    );
+  }
+
+  Widget _buildHorizontalSplitter(void Function(double dy) onDrag) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeRow,
+      child: GestureDetector(
+        onVerticalDragUpdate: (d) => onDrag(d.delta.dy),
+        child: Container(height: 6, color: const Color(0xFF1A1E29)),
+      ),
+    );
+  }
+
+  Widget _buildDesktopLeftPanel() {
+    const tabs = ['Media', 'Transitions', 'Animations', 'Audio/SFX', 'Text/Fonts', 'Plugins'];
+    const keys = ['media', 'transitions', 'animation', 'audio', 'text', 'luts'];
+    return Container(
+      color: const Color(0xFF12151E),
+      child: Column(
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: List.generate(tabs.length, (i) {
+                final sel = _desktopLeftTab == i;
+                return InkWell(
+                  onTap: () => setState(() => _desktopLeftTab = i),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                    decoration: BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(color: sel ? const Color(0xFF6D4AFF) : Colors.transparent, width: 2),
+                      ),
+                    ),
+                    child: Text(
+                      tabs[i],
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: sel ? Colors.white : Colors.white54),
+                    ),
+                  ),
+                );
+              }),
+            ),
+          ),
+          Expanded(
+            child: keys[_desktopLeftTab] == 'media'
+                ? Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        FilledButton.icon(onPressed: () => _importMedia('aroll'), icon: const Icon(Icons.add), label: const Text('Import A-Roll')),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(onPressed: () => _importMedia('broll'), icon: const Icon(Icons.layers), label: const Text('Import B-Roll')),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(onPressed: () => _importMedia('bgm'), icon: const Icon(Icons.music_note), label: const Text('Import Audio')),
+                      ],
+                    ),
+                  )
+                : _buildToolPanelBody(keys[_desktopLeftTab]),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopInspector() {
+    return Container(
+      color: const Color(0xFF12151E),
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Text('Inspector', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+              const Spacer(),
+              _buildApplyModeToggle(),
+            ],
+          ),
+          const Divider(color: Color(0xFF232838)),
+          Expanded(child: _buildToolPanelBody('edit')),
+        ],
+      ),
+    );
+  }
+
+  // ==================== SHARED TOOL PANEL BODIES ====================
+  Widget _buildToolPanelBody(String key) {
+    switch (key) {
+      case 'transitions':
+        return _buildTransitionsPanel();
+      case 'animation':
+        return _buildAnimationsPanel();
+      case 'audio':
+        return _buildAudioPanel();
+      case 'text':
+        return _buildTextPanel();
+      case 'ratio':
+        return _buildRatioPanel();
+      case 'luts':
+        return _buildLutsPluginsPanel();
+      case 'ai':
+        return _buildAiStudioPanel();
+      case 'edit':
+      default:
+        return _buildEditPanel();
+    }
+  }
+
+  Widget _buildTransitionsPanel() {
+    final filtered = _trCategory == 'All'
+        ? TransitionsCatalog.all
+        : TransitionsCatalog.all.where((t) => t.category == _trCategory).toList();
+    final sel = _selectedClip;
+    return Column(
+      children: [
+        SizedBox(
+          height: 34,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            children: TransitionsCatalog.categories.map((cat) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: Text(cat, style: const TextStyle(fontSize: 11)),
+                  selected: _trCategory == cat,
+                  onSelected: (_) => setState(() => _trCategory = cat),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.all(8),
+            itemCount: filtered.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (_, i) {
+              final tr = filtered[i];
+              return LiveTransitionCard(
+                preset: tr,
+                selected: sel?.transition == tr.shaderKey,
+                onTap: () {
+                  _pushUndo();
+                  final target = _ensureTargetClipOrAdjLayer();
+                  setState(() => target.transition = tr.shaderKey);
+                  _saveProject();
+                },
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAnimationsPanel() {
+    final filtered = AnimationsCatalog.all
+        .where((a) => a.phase == _animPhase && (_animCategory == 'All' || a.category == _animCategory))
+        .toList();
+    final target = _selectedClip;
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
+            children: [
+              _phaseTab('In', AnimationPhase.inAnim),
+              _phaseTab('Out', AnimationPhase.outAnim),
+              _phaseTab('Combo', AnimationPhase.combo),
+              const Spacer(),
+              Text('Dur: ${(target?.animDuration ?? 0.5).toStringAsFixed(1)}s', style: const TextStyle(fontSize: 11, color: Colors.white60)),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: 30,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            children: AnimationsCatalog.categories.map((c) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: Text(c, style: const TextStyle(fontSize: 10)),
+                  selected: _animCategory == c,
+                  onSelected: (_) => setState(() => _animCategory = c),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.all(8),
+            itemCount: filtered.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (_, i) {
+              final a = filtered[i];
+              final isSel = (a.phase == AnimationPhase.inAnim && target?.inAnimation == a.curveKey) ||
+                  (a.phase == AnimationPhase.outAnim && target?.outAnimation == a.curveKey) ||
+                  (a.phase == AnimationPhase.combo && target?.comboAnimation == a.curveKey);
+              return LiveClipAnimCard(
+                preset: a,
+                selected: isSel,
+                onTap: () {
+                  _pushUndo();
+                  final t = _ensureTargetClipOrAdjLayer();
+                  setState(() {
+                    if (a.phase == AnimationPhase.inAnim) t.inAnimation = a.curveKey;
+                    if (a.phase == AnimationPhase.outAnim) t.outAnimation = a.curveKey;
+                    if (a.phase == AnimationPhase.combo) t.comboAnimation = a.curveKey;
+                  });
+                  _saveProject();
+                },
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _phaseTab(String label, AnimationPhase phase) {
+    final active = _animPhase == phase;
+    return InkWell(
+      onTap: () => setState(() => _animPhase = phase),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: active ? const Color(0xFFA78BFA) : Colors.white54,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAudioPanel() {
+    final cats = _audioIsSfx ? AudioCatalog.sfxCategories : AudioCatalog.musicCategories;
+    final all = _audioIsSfx ? AudioCatalog.sfx : AudioCatalog.music;
+    final items = all.where((e) {
+      final catOk = _audioCategory == 'All' || e.category == _audioCategory;
+      final qOk = _audioQuery.isEmpty || e.title.toLowerCase().contains(_audioQuery.toLowerCase());
+      return catOk && qOk;
+    }).toList();
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: const Text('Music (104)', style: TextStyle(fontSize: 11)),
+                selected: !_audioIsSfx,
+                onSelected: (_) => setState(() {
+                  _audioIsSfx = false;
+                  _audioCategory = 'All';
+                }),
+              ),
+              const SizedBox(width: 6),
+              ChoiceChip(
+                label: const Text('SFX (104)', style: TextStyle(fontSize: 11)),
+                selected: _audioIsSfx,
+                onSelected: (_) => setState(() {
+                  _audioIsSfx = true;
+                  _audioCategory = 'All';
+                }),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () => _importMedia(_audioIsSfx ? 'sfx' : 'bgm'),
+                icon: const Icon(Icons.upload_file, size: 16),
+                label: const Text('Upload', style: TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: 30,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            children: cats.map((c) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: Text(c, style: const TextStyle(fontSize: 10)),
+                  selected: _audioCategory == c,
+                  onSelected: (_) => setState(() => _audioCategory = c),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        Expanded(
+          child: ListView.builder(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            itemCount: items.length,
+            itemBuilder: (_, i) {
+              final item = items[i];
+              return ListTile(
+                dense: true,
+                leading: Icon(item.isSfx ? Icons.graphic_eq : Icons.music_note, color: const Color(0xFF2DD4BF), size: 18),
+                title: Text(item.title, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                subtitle: Text('${item.category} • ${item.durationSec}s • Royalty-Free', style: const TextStyle(fontSize: 10, color: Colors.white54)),
+                trailing: IconButton(
+                  icon: const Icon(Icons.add_circle_outline, color: Color(0xFF7C5CFF), size: 20),
+                  onPressed: () => _addAudioLibraryItem(item),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTextPanel() {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
+            children: [
+              ChoiceChip(label: const Text('Fonts (103)', style: TextStyle(fontSize: 11)), selected: _textTab == 0, onSelected: (_) => setState(() => _textTab = 0)),
+              const SizedBox(width: 6),
+              ChoiceChip(label: const Text('Styles (105)', style: TextStyle(fontSize: 11)), selected: _textTab == 1, onSelected: (_) => setState(() => _textTab = 1)),
+              const SizedBox(width: 6),
+              ChoiceChip(label: const Text('Anim (105)', style: TextStyle(fontSize: 11)), selected: _textTab == 2, onSelected: (_) => setState(() => _textTab = 2)),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () => _addTextClip(text: 'Sample Text'),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Add', style: TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
+        ),
+        if (_textTab == 0)
+          Expanded(
+            child: Column(
+              children: [
+                SizedBox(
+                  height: 28,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    children: TextCatalog.fontCategories.map((c) {
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ChoiceChip(
+                          label: Text(c, style: const TextStyle(fontSize: 10)),
+                          selected: _fontCategory == c,
+                          onSelected: (_) => setState(() => _fontCategory = c),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+                Expanded(
+                  child: GridView.builder(
+                    padding: const EdgeInsets.all(8),
+                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
                       mainAxisSpacing: 6,
                       crossAxisSpacing: 6,
-                      children: ['Zoom In', 'Whip Pan', 'Curtain', 'Glitch'].map((tr) => Container(
-                        decoration: BoxDecoration(color: const Color(0xFF1A2234), borderRadius: BorderRadius.circular(8)),
-                        child: Center(child: Text('$tr\n(Live Preview)', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Colors.cyanAccent))),
-                      )).toList(),
+                      childAspectRatio: 2.3,
                     ),
-                    ListView(padding: const EdgeInsets.all(8), children: [
-                      FilledButton.tonal(onPressed: () => _addClipManual('bgm'), child: const Text('+ Upload Music / SFX')),
-                      const SizedBox(height: 8),
-                      const Text('Built-in SFX: Whoosh · Pop · Riser · Ding', style: TextStyle(fontSize: 11, color: Colors.white54)),
-                    ]),
-                    const Padding(
-                      padding: EdgeInsets.all(10),
-                      child: Text('Supported: .cube LUTs · GLSL/ISF · Lottie .json · Desktop OFX & VST3', style: TextStyle(fontSize: 11, color: Colors.white60)),
+                    itemCount: TextCatalog.fonts.where((f) => _fontCategory == 'All' || f.category == _fontCategory).length,
+                    itemBuilder: (_, i) {
+                      final list = TextCatalog.fonts.where((f) => _fontCategory == 'All' || f.category == _fontCategory).toList();
+                      final f = list[i];
+                      return InkWell(
+                        onTap: () {
+                          final sel = _selectedClip;
+                          if (sel != null && sel.trackType == 'text') {
+                            setState(() => sel.fontId = f.id);
+                            _saveProject();
+                          } else {
+                            _addTextClip(text: f.name);
+                          }
+                        },
+                        child: Container(
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1A1E2A),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFF282E40)),
+                          ),
+                          child: Text(
+                            f.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontFamily: f.fontFamily, fontWeight: f.weight, fontSize: 11),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (_textTab == 1)
+          Expanded(
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.all(8),
+              itemCount: TextCatalog.styles.where((s) => _styleCategory == 'All' || s.category == _styleCategory).length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (_, i) {
+                final list = TextCatalog.styles.where((s) => _styleCategory == 'All' || s.category == _styleCategory).toList();
+                final s = list[i];
+                return InkWell(
+                  onTap: () {
+                    final sel = _selectedClip;
+                    if (sel != null && sel.trackType == 'text') {
+                      setState(() => sel.textStyleId = s.id);
+                      _saveProject();
+                    } else {
+                      _addTextClip(text: s.name);
+                    }
+                  },
+                  child: Container(
+                    width: 110,
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0E1118),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFF282E40)),
                     ),
-                  ],
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          decoration: BoxDecoration(color: s.backgroundColor, borderRadius: BorderRadius.circular(5)),
+                          child: Text(
+                            s.uppercase ? 'STYLE' : 'Style',
+                            style: TextStyle(
+                              color: s.textColor,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: s.letterSpacing,
+                              shadows: s.glowColor != null ? [Shadow(color: s.glowColor!, blurRadius: 10)] : null,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(s.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: Colors.white60)),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        if (_textTab == 2)
+          Expanded(
+            child: Column(
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: ['In', 'Out', 'Loop'].map((p) {
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      child: ChoiceChip(
+                        label: Text(p, style: const TextStyle(fontSize: 10)),
+                        selected: _textAnimPhase == p,
+                        onSelected: (_) => setState(() => _textAnimPhase = p),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                Expanded(
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.all(8),
+                    itemCount: TextCatalog.animations.where((a) => a.phase == _textAnimPhase).length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 8),
+                    itemBuilder: (_, i) {
+                      final list = TextCatalog.animations.where((a) => a.phase == _textAnimPhase).toList();
+                      final a = list[i];
+                      return LiveTextAnimCard(
+                        preset: a,
+                        selected: _selectedClip?.textAnimId == a.id,
+                        onTap: () {
+                          final sel = _selectedClip;
+                          if (sel != null && sel.trackType == 'text') {
+                            setState(() => sel.textAnimId = a.id);
+                            _saveProject();
+                          } else {
+                            _addTextClip(text: a.name);
+                          }
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildRatioPanel() {
+    const ratios = ['16:9', '9:16', '1:1', '4:5', '21:9'];
+    return Center(
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        children: ratios.map((r) {
+          final sel = _proj.aspectRatio == r;
+          return ChoiceChip(
+            label: Text(r, style: const TextStyle(fontWeight: FontWeight.w700)),
+            selected: sel,
+            onSelected: (_) {
+              setState(() => _proj.aspectRatio = r);
+              _saveProject();
+            },
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildLutsPluginsPanel() {
+    return ListView(
+      padding: const EdgeInsets.all(10),
+      children: [
+        Row(
+          children: [
+            const Text('LUTs, Shaders & Plugins', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+            const Spacer(),
+            TextButton.icon(onPressed: _importPluginFile, icon: const Icon(Icons.add, size: 16), label: const Text('Import .cube/.ofx/.vst3', style: TextStyle(fontSize: 11))),
+          ],
+        ),
+        ..._plugins.map((p) => ListTile(
+              dense: true,
+              leading: Icon(p.desktopOnly ? Icons.desktop_windows : Icons.auto_fix_high, size: 18, color: const Color(0xFFA78BFA)),
+              title: Text(p.name, style: const TextStyle(fontSize: 12)),
+              subtitle: Text(p.kind.name, style: const TextStyle(fontSize: 10, color: Colors.white54)),
+              trailing: TextButton(
+                onPressed: () {
+                  _pushUndo();
+                  final target = _ensureTargetClipOrAdjLayer();
+                  setState(() => target.lutPath = p.path);
+                  _saveProject();
+                },
+                child: Text(_applyToAdjLayer ? '+ Adj Layer' : 'Apply'),
+              ),
+            )),
+      ],
+    );
+  }
+
+  Widget _buildAiStudioPanel() {
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.subtitles, color: Color(0xFFA78BFA)),
+          title: const Text('Offline Auto-Captions (whisper.cpp)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+          subtitle: const Text('Generates editable text clips on Text track', style: TextStyle(fontSize: 11, color: Colors.white54)),
+          trailing: FilledButton(
+            onPressed: () => _addTextClip(text: 'Auto-Caption Sample'),
+            child: const Text('Run'),
+          ),
+        ),
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.auto_awesome, color: Color(0xFF38BDF8)),
+          title: const Text('AI Smart Rough Cut + B-Roll', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+          subtitle: const Text('Edits unified timeline—manual tweaks work anytime', style: TextStyle(fontSize: 11, color: Colors.white54)),
+          trailing: FilledButton(
+            onPressed: _splitAtPlayhead,
+            child: const Text('Apply'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildEditPanel() {
+    final target = _selectedClip;
+    if (target == null) {
+      return Center(
+        child: FilledButton.icon(
+          onPressed: () => _importMedia('aroll'),
+          icon: const Icon(Icons.add),
+          label: const Text('Add Video Clip'),
+        ),
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      children: [
+        Text(
+          'Editing: ${target.label} (${target.isAdjustmentLayer ? "ADJ Layer" : target.trackType.toUpperCase()})',
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFFA78BFA)),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Text('Volume ${(target.volume * 100).round()}%', style: const TextStyle(fontSize: 11)),
+            Expanded(
+              child: Slider(
+                value: target.volume.clamp(0.0, 2.0),
+                min: 0.0,
+                max: 2.0,
+                onChanged: (v) => setState(() => target.volume = v),
+                onChangeEnd: (_) => _saveProject(),
+              ),
+            ),
+          ],
+        ),
+        Row(
+          children: [
+            Text('Scale ${target.scale.toStringAsFixed(2)}x', style: const TextStyle(fontSize: 11)),
+            Expanded(
+              child: Slider(
+                value: target.scale.clamp(0.2, 3.0),
+                min: 0.2,
+                max: 3.0,
+                onChanged: (v) => setState(() => target.scale = v),
+                onChangeEnd: (_) => _saveProject(),
+              ),
+            ),
+          ],
+        ),
+        Wrap(
+          spacing: 8,
+          children: [
+            OutlinedButton.icon(onPressed: _splitAtPlayhead, icon: const Icon(Icons.content_cut, size: 15), label: const Text('Split')),
+            OutlinedButton.icon(
+              onPressed: () {
+                _pushUndo();
+                setState(() {
+                  _proj.clips.removeWhere((c) => c.id == target.id);
+                  _selectedClipId = _proj.clips.isEmpty ? null : _proj.clips.first.id;
+                });
+                _saveProject();
+              },
+              icon: const Icon(Icons.delete_outline, size: 15, color: Colors.redAccent),
+              label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // ==================== MULTI-TRACK TIMELINE ====================
+  Widget _buildTimeline() {
+    const pxPerSec = 24.0;
+    final totalSec = math.max(24.0, _proj.durationSec + 6.0);
+    final timelineWidth = totalSec * pxPerSec;
+
+    final adjClips = _proj.clips.where((c) => c.trackType == 'adj').toList();
+    final arollClips = _proj.clips.where((c) => c.trackType == 'aroll').toList();
+    final brollClips = _proj.clips.where((c) => c.trackType == 'broll').toList();
+    final audioClips = _proj.clips.where((c) => c.trackType == 'bgm' || c.trackType == 'sfx').toList();
+    final textClips = _proj.clips.where((c) => c.trackType == 'text').toList();
+
+    return Container(
+      color: const Color(0xFF0A0C10),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: SizedBox(
+          width: timelineWidth + 80,
+          child: Stack(
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Time Ruler
+                  GestureDetector(
+                    onTapDown: (d) {
+                      setState(() => _playhead = (d.localPosition.dx / pxPerSec).clamp(0.0, totalSec));
+                    },
+                    child: Container(
+                      height: 22,
+                      color: const Color(0xFF12151E),
+                      child: Row(
+                        children: List.generate((totalSec / 2).ceil(), (i) {
+                          return SizedBox(
+                            width: pxPerSec * 2,
+                            child: Text(
+                              _fmtTime(i * 2.0),
+                              style: const TextStyle(fontSize: 10, color: Colors.white54),
+                            ),
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildTrackRow('TEXT', textClips, pxPerSec, const Color(0xFF7C3AED), onAdd: () => _addTextClip()),
+                          _buildTrackRow('ADJ', adjClips, pxPerSec, const Color(0xFFD97706), onAdd: () {
+                            setState(() => _applyToAdjLayer = true);
+                            _ensureTargetClipOrAdjLayer();
+                            _saveProject();
+                          }),
+                          _buildMainVideoRow(arollClips, pxPerSec),
+                          _buildTrackRow('B-ROLL', brollClips, pxPerSec, const Color(0xFF2563EB), onAdd: () => _importMedia('broll')),
+                          _buildTrackRow('AUDIO', audioClips, pxPerSec, const Color(0xFF0D9488), onAdd: () => _importMedia('bgm')),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              // Playhead Needle
+              Positioned(
+                left: _playhead * pxPerSec,
+                top: 0,
+                bottom: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    width: 2,
+                    color: Colors.white,
+                  ),
                 ),
               ),
             ],
           ),
         ),
-      );
+      ),
+    );
+  }
 
-  Widget _buildTimelinePanel() => _panelCard(
-        'UNIFIED TIMELINE (MANUAL + AI)',
-        ListView(
-          padding: const EdgeInsets.all(8),
-          children: ['aroll', 'broll', 'bgm', 'text'].map((tr) {
-            final trClips = widget.project.clips.where((c) => c.trackType == tr).toList();
-            return Container(
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(color: const Color(0xFF0E131D), borderRadius: BorderRadius.circular(8)),
-              child: Wrap(
-                spacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text('${tr.toUpperCase()}:', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white54)),
-                  if (trClips.isEmpty)
-                    const Text('Empty', style: TextStyle(fontSize: 11, color: Colors.white24))
-                  else
-                    ...trClips.map((c) => ChoiceChip(
-                          selected: _selected?.id == c.id,
-                          label: Text('${c.label} (${(c.end - c.start).toStringAsFixed(1)}s)', style: const TextStyle(fontSize: 11)),
-                          onSelected: (_) => setState(() => _selected = c),
-                        )),
-                ],
-              ),
+  Widget _buildMainVideoRow(List<TimelineClip> clips, double pxPerSec) {
+    return Container(
+      height: 54,
+      margin: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          ...List.generate(clips.length, (i) {
+            final c = clips[i];
+            final sel = c.id == _selectedClipId;
+            final w = math.max(54.0, (c.end - c.start) * pxPerSec);
+            return Row(
+              children: [
+                GestureDetector(
+                  onTap: () => setState(() {
+                    _selectedClipId = c.id;
+                    _applyToAdjLayer = false;
+                  }),
+                  child: Container(
+                    width: w,
+                    height: 48,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1F2638),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        c.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                ),
+                if (i < clips.length - 1)
+                  InkWell(
+                    onTap: () {
+                      setState(() {
+                        _selectedClipId = clips[i + 1].id;
+                        if (!_isDesktop) _mobileSheet = 'transitions';
+                      });
+                    },
+                    child: Container(
+                      width: 22,
+                      height: 22,
+                      margin: const EdgeInsets.symmetric(horizontal: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: const Icon(Icons.compare_arrows, size: 14, color: Colors.black),
+                    ),
+                  ),
+              ],
             );
-          }).toList(),
-        ),
-      );
-
-  @override
-  Widget build(BuildContext context) {
-    final proj = widget.project;
-    final isWide = MediaQuery.of(context).size.width >= 900;
-    return Scaffold(
-      backgroundColor: const Color(0xFF0A0D14),
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF101522),
-        title: Text(proj.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-        actions: [
-          if (isWide) ...[
-            DropdownButton<DesktopWorkspaceLayout>(
-              value: _ws,
-              underline: const SizedBox(),
-              dropdownColor: const Color(0xFF151C2C),
-              style: const TextStyle(fontSize: 12, color: Colors.white),
-              items: _layouts.map((l) => DropdownMenuItem(value: l, child: Text('Layout: ${l.name}'))).toList(),
-              onChanged: (l) => setState(() { if (l != null) _ws = l; }),
-            ),
-            IconButton(tooltip: 'Save Workspace', icon: const Icon(Icons.bookmark_add_outlined, size: 18), onPressed: _saveCustomWorkspace),
-          ],
-          DropdownButton<ProxyMode>(
-            value: proj.proxyMode,
-            underline: const SizedBox(),
-            dropdownColor: const Color(0xFF151C2C),
-            style: const TextStyle(fontSize: 12, color: Colors.cyanAccent),
-            items: const [
-              DropdownMenuItem(value: ProxyMode.auto, child: Text('Proxy: Auto')),
-              DropdownMenuItem(value: ProxyMode.original, child: Text('Proxy: Original')),
-              DropdownMenuItem(value: ProxyMode.p720, child: Text('Proxy: 720p')),
-              DropdownMenuItem(value: ProxyMode.p480, child: Text('Proxy: 480p')),
-            ],
-            onChanged: (m) async {
-              if (m == null) return;
-              setState(() => proj.proxyMode = m);
-              widget.engine.setProxyMode(m.index);
-              await _save();
-            },
-          ),
+          }),
           const SizedBox(width: 8),
-          FilledButton.icon(
-            onPressed: _openExportDialog,
-            icon: const Icon(Icons.upload_rounded, size: 16),
-            label: Text('Export (${proj.exportResolution.name.toUpperCase()})', style: const TextStyle(fontSize: 12)),
+          InkWell(
+            onTap: () => _importMedia('aroll'),
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(Icons.add, color: Colors.black),
+            ),
           ),
-          const SizedBox(width: 10),
         ],
       ),
-      body: isWide
-          ? LayoutBuilder(builder: (_, box) {
-              final leftW = box.maxWidth * _ws.leftPanelFraction;
-              final rightW = box.maxWidth * _ws.rightPanelFraction;
-              final botH = box.maxHeight * _ws.bottomTimelineFraction;
-              return Column(
-                children: [
-                  Expanded(
-                    child: Row(
-                      children: [
-                        SizedBox(width: leftW, child: Padding(padding: const EdgeInsets.all(6), child: _buildLibraryPanel())),
-                        MouseRegion(
-                          cursor: SystemMouseCursors.resizeColumn,
-                          child: GestureDetector(
-                            onHorizontalDragUpdate: (d) => setState(() {
-                              _ws.leftPanelFraction = (_ws.leftPanelFraction + d.delta.dx / box.maxWidth).clamp(0.14, 0.40);
-                            }),
-                            child: Container(width: 4, color: Colors.white10),
-                          ),
-                        ),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.all(6),
-                            child: _panelCard('PROGRAM PREVIEW (GPU SURFACE)', const Center(child: Text('Native C++ GPU Preview', style: TextStyle(color: Colors.white54)))),
-                          ),
-                        ),
-                        MouseRegion(
-                          cursor: SystemMouseCursors.resizeColumn,
-                          child: GestureDetector(
-                            onHorizontalDragUpdate: (d) => setState(() {
-                              _ws.rightPanelFraction = (_ws.rightPanelFraction - d.delta.dx / box.maxWidth).clamp(0.14, 0.40);
-                            }),
-                            child: Container(width: 4, color: Colors.white10),
-                          ),
-                        ),
-                        SizedBox(
-                          width: rightW,
-                          child: Padding(
-                            padding: const EdgeInsets.all(6),
-                            child: _panelCard(
-                              'INSPECTOR · CAPTIONS (SRT/XML) · AI',
-                              Center(
-                                child: Text(
-                                  _selected == null ? 'Select any clip to edit manually' : 'Editing: ${_selected!.label}',
-                                  style: const TextStyle(color: Colors.white70, fontSize: 12),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+    );
+  }
+
+  Widget _buildTrackRow(String tag, List<TimelineClip> clips, double pxPerSec, Color color, {VoidCallback? onAdd}) {
+    return Container(
+      height: 34,
+      margin: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        children: [
+          Container(
+            width: 52,
+            alignment: Alignment.center,
+            margin: const EdgeInsets.only(right: 6),
+            decoration: BoxDecoration(color: const Color(0xFF151924), borderRadius: BorderRadius.circular(5)),
+            child: Text(tag, style: const TextStyle(fontSize: 9, color: Colors.white60, fontWeight: FontWeight.w700)),
+          ),
+          ...clips.map((c) {
+            final sel = c.id == _selectedClipId;
+            final w = math.max(52.0, (c.end - c.start) * pxPerSec);
+            return GestureDetector(
+              onTap: () => setState(() {
+                _selectedClipId = c.id;
+                if (c.trackType == 'adj') _applyToAdjLayer = true;
+              }),
+              child: Container(
+                width: w,
+                height: 30,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  color: color.withOpacity(0.28),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
+                ),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    c.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
                   ),
-                  MouseRegion(
-                    cursor: SystemMouseCursors.resizeRow,
-                    child: GestureDetector(
-                      onVerticalDragUpdate: (d) => setState(() {
-                        _ws.bottomTimelineFraction = (_ws.bottomTimelineFraction - d.delta.dy / box.maxHeight).clamp(0.22, 0.60);
-                      }),
-                      child: Container(height: 4, color: Colors.white10),
-                    ),
-                  ),
-                  SizedBox(height: botH, child: Padding(padding: const EdgeInsets.all(6), child: _buildTimelinePanel())),
-                ],
-              );
-            })
-          : Column(
-              children: [
-                Expanded(flex: 4, child: Padding(padding: const EdgeInsets.all(8), child: _panelCard('PREVIEW', const Center(child: Text('Native GPU Preview', style: TextStyle(color: Colors.white54)))))),
-                Expanded(flex: 3, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: _buildLibraryPanel())),
-                Expanded(flex: 4, child: Padding(padding: const EdgeInsets.all(8), child: _buildTimelinePanel())),
-              ],
+                ),
+              ),
+            );
+          }),
+          if (onAdd != null)
+            IconButton(
+              icon: const Icon(Icons.add_circle_outline, size: 17, color: Colors.white38),
+              onPressed: onAdd,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
             ),
+        ],
+      ),
     );
   }
 }

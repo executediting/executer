@@ -18,7 +18,7 @@ jobs:
         with:
           channel: 'stable'
           cache: true
-      - name: Install Android NDK & CMake
+      - name: Install Android NDK, CMake & API 36 SDK
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
@@ -26,73 +26,32 @@ jobs:
         working-directory: app_flutter
         run: |
           flutter create --platforms=android --org com.executor.studio .
-          python - <<'PY'
-          import re
-          from pathlib import Path
-
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
-          contents = manifest.read_text()
-          updated, replacements = re.subn(r'android:label="[^"]+"', 'android:label="Executer Pro"', contents)
-          if replacements != 1:
-              raise SystemExit(f"Expected one Android app label in {manifest}, found {replacements}")
-          manifest.write_text(updated)
-
-          gradle_files = (Path("android/app/build.gradle.kts"), Path("android/app/build.gradle"))
-          gradle_file = next((path for path in gradle_files if path.is_file()), None)
-          if gradle_file is None:
-              raise SystemExit("Flutter did not generate an Android app Gradle file")
-          contents = gradle_file.read_text()
-          updated, replacements = re.subn(
-              r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)(?:flutter\.compileSdkVersion|\d+)",
-              r"\g<1>36",
-              contents,
-          )
-          if replacements != 1:
-              raise SystemExit(f"Expected one compileSdk setting in {gradle_file}, found {replacements}")
-          gradle_file.write_text(updated)
-
-          root_gradle_files = (Path("android/build.gradle.kts"), Path("android/build.gradle"))
-          root_gradle_file = next((path for path in root_gradle_files if path.is_file()), None)
-          if root_gradle_file is None:
-              raise SystemExit("Flutter did not generate an Android root Gradle file")
-          if root_gradle_file.suffix == ".kts":
-              hook = """
-          subprojects {
-              afterEvaluate {
-                  val androidExtension = extensions.findByName("android")
-                  if (androidExtension != null) {
-                      val compileSdkSetter = androidExtension.javaClass.methods.firstOrNull {
-                          it.parameterCount == 1 &&
-                              it.parameterTypes[0] == Int::class.javaPrimitiveType &&
-                              it.name in setOf("setCompileSdk", "setCompileSdkVersion", "compileSdkVersion")
-                      } ?: error("No Android compile SDK setter found for $path")
-                      compileSdkSetter.invoke(androidExtension, 36)
-                  }
-              }
-          }
-          """
-          else:
-              hook = """
-          subprojects {
-              afterEvaluate {
-                  def androidExtension = extensions.findByName("android")
-                  if (androidExtension != null) {
-                      def compileSdkSetter = androidExtension.class.methods.find {
-                          it.parameterCount == 1 &&
-                              it.parameterTypes[0] == Integer.TYPE &&
-                              it.name in ["setCompileSdk", "setCompileSdkVersion", "compileSdkVersion"]
-                      }
-                      if (compileSdkSetter == null) {
-                          throw new GradleException("No Android compile SDK setter found for ${path}")
-                      }
-                      compileSdkSetter.invoke(androidExtension, 36)
-                  }
-              }
-          }
-          """
-          root_gradle_file.write_text(hook + root_gradle_file.read_text())
-          PY
           flutter pub get
+          python3 - << 'PY'
+          import os, re
+          for p in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
+              if os.path.exists(p):
+                  txt = open(p).read()
+                  txt = re.sub(r"compileSdk\s*=?\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdk = 36" if p.endswith(".kts") else "compileSdk 36", txt)
+                  open(p, "w").write(txt)
+          if os.path.exists("android/build.gradle"):
+              root_g = open("android/build.gradle").read()
+              hook = "\nsubprojects {\n    afterEvaluate { project ->\n        if (project.hasProperty('android')) {\n            project.android {\n                compileSdkVersion 36\n            }\n        }\n    }\n}\n"
+              if "compileSdkVersion 36" not in root_g:
+                  root_g = hook + root_g
+                  open("android/build.gradle", "w").write(root_g)
+          if os.path.exists("android/build.gradle.kts"):
+              root_k = open("android/build.gradle.kts").read()
+              hook_k = "\nsubprojects {\n    plugins.withId(\"com.android.library\") {\n        extensions.configure<com.android.build.gradle.LibraryExtension> {\n            compileSdk = 36\n        }\n    }\n}\n"
+              if "compileSdk = 36" not in root_k:
+                  root_k = hook_k + root_k
+                  open("android/build.gradle.kts", "w").write(root_k)
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest):
+              m = open(manifest).read()
+              m = re.sub(r'android:label="[^"]*"', 'android:label="Executer Pro"', m)
+              open(manifest, "w").write(m)
+          PY
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cmake -S ../engine_cpp -B ../build_android \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/26.3.11579264/build/cmake/android.toolchain.cmake \
@@ -125,15 +84,6 @@ jobs:
         run: |
           flutter create --platforms=windows .
           flutter pub get
-          $mainCpp = "windows/runner/main.cpp"
-          $contents = Get-Content -Raw $mainCpp
-          $titlePattern = 'window\.Create\(L"[^"]*"'
-          $titleMatches = [regex]::Matches($contents, $titlePattern)
-          if ($titleMatches.Count -ne 1) {
-            throw "Expected one Windows window title in $mainCpp, found $($titleMatches.Count)"
-          }
-          $updated = [regex]::Replace($contents, $titlePattern, 'window.Create(L"Executer Pro"')
-          [System.IO.File]::WriteAllText($mainCpp, $updated)
           cmake -S ../engine_cpp -B ../build_win -DCMAKE_BUILD_TYPE=Release
           cmake --build ../build_win --config Release
           flutter build windows --release

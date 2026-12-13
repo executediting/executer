@@ -60,7 +60,7 @@ EXEC_API void exec_probe_device(ExecDeviceProfile* out_profile) {
     if (!out_profile) return;
     std::memset(out_profile, 0, sizeof(ExecDeviceProfile));
     const int32_t ram_mb = detect_ram_mb();
-    const int32_t cores = std::max(2, static_cast<int32_t>(std::thread::hardware_concurrency()));
+    const int32_t cores = (std::max)(2, static_cast<int32_t>(std::thread::hardware_concurrency()));
 #ifdef EXECUTOR_DESKTOP
     const int32_t is_desktop = 1;
 #else

@@ -42,7 +42,7 @@ class PluginItem {
 class KeyframePoint {
   double time;
   double value;
-  String easing; // linear | easeInOut
+  String easing;
 
   KeyframePoint({required this.time, required this.value, this.easing = 'linear'});
 
@@ -56,17 +56,36 @@ class KeyframePoint {
 
 class TimelineClip {
   final String id;
-  final String trackType; // aroll | broll | bgm | sfx | text
+  final String trackType; // aroll | broll | adj | bgm | sfx | text
   final String mediaUri;
-  final String label;
+  String label;
   double start;
   double end;
   double inPoint;
   double volume;
   double speed;
+  bool muted;
+  bool duckingEnabled;
   String layout; // fullscreen | pip | pip-circle | split-left | split-right | split-top | split-bottom
   String transition;
+  double transitionDuration;
+  String inAnimation;
+  String outAnimation;
+  String comboAnimation;
+  double animDuration;
   String lutPath;
+  double posX;
+  double posY;
+  double scale;
+  double rotation;
+  double opacity;
+  double brightness;
+  double contrast;
+  double saturation;
+  String textContent;
+  String fontId;
+  String textStyleId;
+  String textAnimId;
   ClipOrigin origin;
   List<KeyframePoint> volumeKeyframes;
 
@@ -80,12 +99,33 @@ class TimelineClip {
     this.inPoint = 0,
     this.volume = 1.0,
     this.speed = 1.0,
+    this.muted = false,
+    this.duckingEnabled = true,
     this.layout = 'fullscreen',
     this.transition = 'cut',
+    this.transitionDuration = 0.5,
+    this.inAnimation = '',
+    this.outAnimation = '',
+    this.comboAnimation = '',
+    this.animDuration = 0.5,
     this.lutPath = '',
+    this.posX = 0.0,
+    this.posY = 0.0,
+    this.scale = 1.0,
+    this.rotation = 0.0,
+    this.opacity = 1.0,
+    this.brightness = 0.0,
+    this.contrast = 1.0,
+    this.saturation = 1.0,
+    this.textContent = '',
+    this.fontId = 'font_001',
+    this.textStyleId = 'tstyle_001',
+    this.textAnimId = 'tanim_001',
     this.origin = ClipOrigin.manual,
     List<KeyframePoint>? volumeKeyframes,
   }) : volumeKeyframes = volumeKeyframes ?? [];
+
+  bool get isAdjustmentLayer => trackType == 'adj';
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -97,9 +137,28 @@ class TimelineClip {
         'inPoint': inPoint,
         'volume': volume,
         'speed': speed,
+        'muted': muted,
+        'duckingEnabled': duckingEnabled,
         'layout': layout,
         'transition': transition,
+        'transitionDuration': transitionDuration,
+        'inAnimation': inAnimation,
+        'outAnimation': outAnimation,
+        'comboAnimation': comboAnimation,
+        'animDuration': animDuration,
         'lutPath': lutPath,
+        'posX': posX,
+        'posY': posY,
+        'scale': scale,
+        'rotation': rotation,
+        'opacity': opacity,
+        'brightness': brightness,
+        'contrast': contrast,
+        'saturation': saturation,
+        'textContent': textContent,
+        'fontId': fontId,
+        'textStyleId': textStyleId,
+        'textAnimId': textAnimId,
         'origin': origin.name,
         'volumeKeyframes': volumeKeyframes.map((k) => k.toJson()).toList(),
       };
@@ -114,9 +173,28 @@ class TimelineClip {
         inPoint: (j['inPoint'] as num?)?.toDouble() ?? 0,
         volume: (j['volume'] as num?)?.toDouble() ?? 1.0,
         speed: (j['speed'] as num?)?.toDouble() ?? 1.0,
+        muted: (j['muted'] as bool?) ?? false,
+        duckingEnabled: (j['duckingEnabled'] as bool?) ?? true,
         layout: (j['layout'] as String?) ?? 'fullscreen',
         transition: (j['transition'] as String?) ?? 'cut',
+        transitionDuration: (j['transitionDuration'] as num?)?.toDouble() ?? 0.5,
+        inAnimation: (j['inAnimation'] as String?) ?? '',
+        outAnimation: (j['outAnimation'] as String?) ?? '',
+        comboAnimation: (j['comboAnimation'] as String?) ?? '',
+        animDuration: (j['animDuration'] as num?)?.toDouble() ?? 0.5,
         lutPath: (j['lutPath'] as String?) ?? '',
+        posX: (j['posX'] as num?)?.toDouble() ?? 0.0,
+        posY: (j['posY'] as num?)?.toDouble() ?? 0.0,
+        scale: (j['scale'] as num?)?.toDouble() ?? 1.0,
+        rotation: (j['rotation'] as num?)?.toDouble() ?? 0.0,
+        opacity: (j['opacity'] as num?)?.toDouble() ?? 1.0,
+        brightness: (j['brightness'] as num?)?.toDouble() ?? 0.0,
+        contrast: (j['contrast'] as num?)?.toDouble() ?? 1.0,
+        saturation: (j['saturation'] as num?)?.toDouble() ?? 1.0,
+        textContent: (j['textContent'] as String?) ?? '',
+        fontId: (j['fontId'] as String?) ?? 'font_001',
+        textStyleId: (j['textStyleId'] as String?) ?? 'tstyle_001',
+        textAnimId: (j['textAnimId'] as String?) ?? 'tanim_001',
         origin: (j['origin'] == 'ai') ? ClipOrigin.ai : ClipOrigin.manual,
         volumeKeyframes: ((j['volumeKeyframes'] as List?) ?? [])
             .map((e) => KeyframePoint.fromJson(Map<String, dynamic>.from(e as Map)))
@@ -128,7 +206,7 @@ class VideoProject {
   final String id;
   String title;
   DateTime updatedAt;
-  String aspectRatio;
+  String aspectRatio; // '16:9', '9:16', '1:1', '4:5', '21:9'
   ProxyMode proxyMode;
   ExportResolution exportResolution;
   int exportFps;
@@ -150,6 +228,19 @@ class VideoProject {
   }) : clips = clips ?? [];
 
   double get durationSec => clips.isEmpty ? 0.0 : clips.map((c) => c.end).reduce((a, b) => a > b ? a : b);
+
+  static String resLabel(ExportResolution r) {
+    switch (r) {
+      case ExportResolution.p720:
+        return '720p';
+      case ExportResolution.p1080:
+        return '1080p';
+      case ExportResolution.p1440_2k:
+        return '2K';
+      case ExportResolution.p2160_4k:
+        return '4K';
+    }
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
