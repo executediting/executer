@@ -370,7 +370,7 @@ internal class VideoExporter(
             }
             val maxWidth = lines.maxOf { paint.measureText(it) } + paddingX * 2
             val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = background
+                this.color = background
                 alpha = (Color.alpha(background) * opacity).toInt().coerceIn(0, 255)
             }
             val transformScale = (clip.number("scale", 1.0) * animation.scale).coerceIn(0.05, 5.0).toFloat()
@@ -1320,7 +1320,7 @@ internal class VideoExporter(
         return -1
     }
 
-    private class GlesCompositor(
+    private inner class GlesCompositor(
         private val surface: Surface,
         private val width: Int,
         private val height: Int,
