@@ -71,6 +71,39 @@ class NativeMedia {
     }
   }
 
+  static Future<List<double>> extractAudioWaveform({
+    required String path,
+    int samples = 256,
+  }) async {
+    if (!Platform.isAndroid) return const [];
+    if (path.isEmpty) {
+      throw ArgumentError.value(path, 'path', 'A media file path is required.');
+    }
+    if (samples < 1 || samples > 8192) {
+      throw RangeError.range(samples, 1, 8192, 'samples');
+    }
+    final result = await _ch.invokeMethod<List<dynamic>>(
+      'extractAudioWaveform',
+      {'path': path, 'samples': samples},
+    );
+    if (result == null || result.length != samples) {
+      throw PlatformException(
+        code: 'INVALID_WAVEFORM',
+        message: 'Android returned an invalid waveform sample count.',
+      );
+    }
+    return result.map((sample) {
+      final value = (sample as num).toDouble();
+      if (!value.isFinite) {
+        throw PlatformException(
+          code: 'INVALID_WAVEFORM',
+          message: 'Android returned a non-finite waveform sample.',
+        );
+      }
+      return value.clamp(0.0, 1.0).toDouble();
+    }).toList(growable: false);
+  }
+
   /// Plays an audible preview for any Music or SFX item (or uploaded local file).
   static Future<void> previewAudio({
     required String id,

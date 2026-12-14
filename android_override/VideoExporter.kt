@@ -159,6 +159,20 @@ internal class VideoExporter(
         require(width >= 2 && height >= 2 && width % 2 == 0 && height % 2 == 0 && fps in 1..120 && bitrate > 0) {
             "Export dimensions must be positive even numbers, with a frame rate from 1 to 120 and positive bitrate."
         }
+        val aspectRatio = config["aspectRatio"] as? String
+        if (aspectRatio != null) {
+            require(aspectRatio in setOf("16:9", "9:16", "1:1", "4:5", "21:9")) {
+                "Unsupported export aspect ratio: $aspectRatio."
+            }
+            val components = aspectRatio.split(':')
+            val ratioWidth = components.getOrNull(0)?.toIntOrNull() ?: 0
+            val ratioHeight = components.getOrNull(1)?.toIntOrNull() ?: 0
+            require(ratioWidth > 0 && ratioHeight > 0 &&
+                width.toLong() * ratioHeight == height.toLong() * ratioWidth
+            ) {
+                "Export dimensions do not match the requested $aspectRatio aspect ratio."
+            }
+        }
         require(codec == "h264" || codec == "h265") { "Unsupported export codec: $codec" }
         onProgress(0.0)
         val input = config["clips"] as? List<*> ?: emptyList<Any?>()
@@ -174,10 +188,10 @@ internal class VideoExporter(
                 "Timeline clip '${map["label"] ?: map["id"] ?: "?"}' has an invalid range, in-point, or speed."
             }
             val path = map["mediaUri"] as? String ?: ""
-            val layout = map["layout"] as? String ?: "fullscreen"
+            val layout = normalizeLayout(map["layout"] as? String ?: "fullscreen")
             require(type != "aroll" && type != "broll" || layout in setOf(
                 "fullscreen", "pip", "pip-circle", "split-left", "split-right", "split-top", "split-bottom",
-            )) { "Unsupported video layout '$layout'." }
+            )) { "Unsupported video layout '${map["layout"]}'." }
             Clip(map, type, start, end, inPoint, speed, path)
         }.sortedWith(compareBy<Clip> { it.start }.thenBy { if (it.type == "aroll") 0 else 1 })
         require(clips.isNotEmpty()) { "There are no timeline clips to export." }
@@ -415,9 +429,10 @@ internal class VideoExporter(
                 else -> "sans-serif"
             }
             val bold = fontIndex in 19..35 || styleCategory == 0 || styleCategory == 4
+            val fontSizeRatio = clip.number("fontSizeRatio", 0.055).coerceIn(0.005, 0.5)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textAlign = Paint.Align.CENTER
-                textSize = height * 0.055f
+                textSize = height * fontSizeRatio.toFloat()
                 typeface = android.graphics.Typeface.create(
                     fontFamily,
                     if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL,
@@ -427,8 +442,10 @@ internal class VideoExporter(
             }
             val lines = display.split('\n')
             val lineHeight = paint.textSize * 1.2f
-            val x = width * (0.5f + clip.number("posX", 0.0).toFloat())
-            val centerY = height * (0.78f + clip.number("posY", 0.0).toFloat())
+            val x = width * clip.number("textX", 0.5 + clip.number("posX", 0.0))
+                .coerceIn(0.0, 1.0).toFloat()
+            val centerY = height * clip.number("textY", 0.78 + clip.number("posY", 0.0))
+                .coerceIn(0.0, 1.0).toFloat()
             val totalHeight = lines.size * lineHeight
             var y = centerY - totalHeight / 2 - paint.ascent()
             val paddingX = paint.textSize * (10f / 14f)
@@ -598,9 +615,25 @@ internal class VideoExporter(
             }
             return retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
                 ?.toIntOrNull() ?: 0
+        } catch (error: Exception) {
+            Log.w("VideoExporter", "Unable to read video rotation metadata for $source.", error)
+            return 0
         } finally {
-            retriever.release()
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
         }
+    }
+
+    private fun normalizeLayout(layout: String): String = when (layout) {
+        "full" -> "fullscreen"
+        "pip_circle" -> "pip-circle"
+        "split_left" -> "split-left"
+        "split_right" -> "split-right"
+        "split_top" -> "split-top"
+        "split_bottom" -> "split-bottom"
+        else -> layout
     }
 
     private fun normalizeVideoRotation(degrees: Int): Int {
@@ -676,12 +709,14 @@ internal class VideoExporter(
                 extractor.seekTo(sourceStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 videoWidth = format.getInteger(MediaFormat.KEY_WIDTH)
                 videoHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
+                val formatRotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+                    format.getInteger(MediaFormat.KEY_ROTATION)
+                } else {
+                    0
+                }
+                val metadataRotation = readVideoRotation(clip.path)
                 rotationDegrees = normalizeVideoRotation(
-                    if (format.containsKey(MediaFormat.KEY_ROTATION)) {
-                        format.getInteger(MediaFormat.KEY_ROTATION)
-                    } else {
-                        readVideoRotation(clip.path)
-                    },
+                    if (metadataRotation != 0) metadataRotation else formatRotation,
                 )
                 texture = SurfaceTexture(textureId).apply {
                     setDefaultBufferSize(videoWidth, videoHeight)
@@ -1436,7 +1471,7 @@ internal class VideoExporter(
 
         fun drawVideo(decoder: GpuVideoDecoder, clip: Clip, time: Double) {
             makeCurrent()
-            val layout = clip.string("layout", "fullscreen")
+            val layout = normalizeLayout(clip.string("layout", "fullscreen"))
             val rect = when (layout) {
                 "pip", "pip-circle" -> RectF(width * 0.52f, height * 0.08f, width * 0.96f, height * 0.45f)
                 "split-left" -> RectF(0f, 0f, width / 2f, height.toFloat())
@@ -1687,22 +1722,37 @@ internal class VideoExporter(
 
         private fun setGradeUniforms(program: Int, clip: Clip) {
             val lutPath = clip.string("lutPath").lowercase()
-            val hasGrade = lutPath.isNotEmpty() && lutPath != "none"
-            val contrast = clip.number("contrast", 1.0).coerceIn(0.0, 3.0) *
-                if (hasGrade) 1.05 else 1.0
+            val hasBuiltinGrade = lutPath == "builtin://teal_orange.cube" ||
+                lutPath == "builtin://kodak_2383.cube"
+            var brightness = clip.number("brightness", 0.0).coerceIn(-1.0, 1.0)
+            var contrast = clip.number("contrast", 1.0).coerceIn(0.0, 3.0) *
+                if (hasBuiltinGrade) 1.05 else 1.0
             val saturation = clip.number("saturation", 1.0).coerceIn(0.0, 3.0) *
-                if (hasGrade) 1.05 else 1.0
+                if (hasBuiltinGrade) 1.05 else 1.0
+            if (lutPath == "builtin://glow.fs") {
+                contrast *= 0.94
+                brightness = (brightness + 0.03).coerceIn(-1.0, 1.0)
+            }
             val (redBias, greenBias, blueBias) = when (lutPath) {
                 "builtin://teal_orange.cube" -> Triple(5f / 255f, 2f / 255f, -5f / 255f)
                 "builtin://kodak_2383.cube" -> Triple(7f / 255f, 2f / 255f, -5f / 255f)
+                "builtin://glow.fs" -> Triple(0f, 0f, 0f)
                 else -> Triple(0f, 0f, 0f)
             }
             GLES20.glUniform1f(
                 requiredUniform(program, "uBrightness"),
-                clip.number("brightness", 0.0).coerceIn(-1.0, 1.0).toFloat(),
+                brightness.toFloat(),
             )
             GLES20.glUniform1f(requiredUniform(program, "uContrast"), contrast.toFloat())
             GLES20.glUniform1f(requiredUniform(program, "uSaturation"), saturation.toFloat())
+            GLES20.glUniform1f(
+                requiredUniform(program, "uWarmth"),
+                clip.number("warmth", 0.0).coerceIn(-1.0, 1.0).toFloat(),
+            )
+            GLES20.glUniform1f(
+                requiredUniform(program, "uVignette"),
+                clip.number("vignette", 0.0).coerceIn(0.0, 1.0).toFloat(),
+            )
             GLES20.glUniform3f(
                 requiredUniform(program, "uGradeBias"),
                 redBias,
@@ -1952,6 +2002,8 @@ internal class VideoExporter(
                 uniform float uBrightness;
                 uniform float uContrast;
                 uniform float uSaturation;
+                uniform float uWarmth;
+                uniform float uVignette;
                 uniform float uEffectAlpha;
                 uniform vec3 uGradeBias;
                 uniform float uLutSize;
@@ -1959,11 +2011,12 @@ internal class VideoExporter(
                 uniform vec3 uDomainMin;
                 uniform vec3 uDomainMax;
                 uniform sampler2D uLut;
-                vec3 grade(vec3 source) {
+                vec3 grade(vec3 source, vec2 uv) {
                     vec3 c = (source - vec3(0.5)) * uContrast + vec3(0.5 + uBrightness);
                     float luma = dot(c, vec3(0.213, 0.715, 0.072));
                     c = mix(vec3(luma), c, uSaturation);
                     c += uGradeBias;
+                    c += vec3(uWarmth * 0.08, 0.0, -uWarmth * 0.08);
                     if (uHasLut == 1) {
                         vec3 p = clamp((c - uDomainMin) / (uDomainMax - uDomainMin), 0.0, 1.0);
                         float blue = p.b * (uLutSize - 1.0);
@@ -1975,6 +2028,8 @@ internal class VideoExporter(
                         c = mix(texture2D(uLut, vec2(x0, y)).rgb,
                                 texture2D(uLut, vec2(x1, y)).rgb, fract(blue));
                     }
+                    float edge = clamp((distance(uv, vec2(0.5)) - 0.35) / 0.35710678, 0.0, 1.0);
+                    c *= 1.0 - uVignette * 0.75 * edge * edge;
                     return c;
                 }
             """
@@ -1989,7 +2044,7 @@ internal class VideoExporter(
                 void main() {
                     if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    gl_FragColor = vec4(grade(src.rgb), src.a * uAlpha);
+                    gl_FragColor = vec4(grade(src.rgb, vLocal), src.a * uAlpha);
                 }
             """
             private val BITMAP_VIDEO_SHADER = """
@@ -2003,18 +2058,19 @@ internal class VideoExporter(
                 void main() {
                     if (uCircle > 0.5 && distance(vLocal, vec2(0.5)) > 0.5) discard;
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    gl_FragColor = vec4(grade(src.rgb), src.a * uAlpha);
+                    gl_FragColor = vec4(grade(src.rgb, vLocal), src.a * uAlpha);
                 }
             """
             private val FILTER_SHADER = """
                 precision highp float;
                 varying vec2 vTexCoord;
+                varying vec2 vLocal;
                 uniform sampler2D uTexture;
                 uniform float uAlpha;
                 $GRADE_FUNCTION
                 void main() {
                     vec4 src = texture2D(uTexture, vTexCoord);
-                    gl_FragColor = vec4(mix(src.rgb, grade(src.rgb), uEffectAlpha), src.a * uAlpha);
+                    gl_FragColor = vec4(mix(src.rgb, grade(src.rgb, vLocal), uEffectAlpha), src.a * uAlpha);
                 }
             """
             private const val OVERLAY_SHADER = """

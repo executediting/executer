@@ -51,7 +51,12 @@ class _EditorScreenState extends State<EditorScreen> {
   // Real Video Player + Filmstrip Cache
   VideoPlayerController? _vp;
   String? _vpMediaPath;
+  double _vpPlaybackSpeed = 1.0;
+  final Map<String, VideoPlayerController> _brollControllers = {};
+  final Map<String, double> _brollPlaybackSpeeds = {};
   final Map<String, List<String>> _thumbCache = {};
+  final Map<String, List<double>> _waveformCache = {};
+  final Map<String, String> _waveformErrors = {};
   final ScrollController _tlScroll = ScrollController();
   bool _syncingScroll = false;
 
@@ -108,6 +113,7 @@ class _EditorScreenState extends State<EditorScreen> {
     _tlScroll.addListener(_onTimelineScroll);
     _syncVideoPlayerToPlayhead();
     _extractAllThumbnails();
+    _extractAllWaveforms();
   }
 
   @override
@@ -115,6 +121,11 @@ class _EditorScreenState extends State<EditorScreen> {
     _playTimer?.cancel();
     _vp?.removeListener(_onVideoPlayerValueChanged);
     _vp?.dispose();
+    for (final controller in _brollControllers.values) {
+      controller.dispose();
+    }
+    _brollControllers.clear();
+    _brollPlaybackSpeeds.clear();
     _tlScroll.removeListener(_onTimelineScroll);
     _tlScroll.dispose();
     _aiScriptCtrl.dispose();
@@ -172,25 +183,81 @@ class _EditorScreenState extends State<EditorScreen> {
     }
   }
 
+  Future<void> _extractAllWaveforms() async {
+    if (!Platform.isAndroid) return;
+    final paths = _proj.clips
+        .where((clip) => clip.trackType == 'aroll' ||
+            clip.trackType == 'broll' ||
+            clip.trackType == 'bgm' ||
+            clip.trackType == 'sfx')
+        .map((clip) => clip.mediaUri)
+        .where((path) =>
+            path.isNotEmpty &&
+            !path.startsWith('ai://') &&
+            !path.startsWith('library://'))
+        .toSet();
+    for (final path in paths) {
+      if (_waveformCache.containsKey(path) || _waveformErrors.containsKey(path)) {
+        continue;
+      }
+      try {
+        final samples = await NativeMedia.extractAudioWaveform(
+          path: path,
+          samples: 256,
+        );
+        if (mounted) setState(() => _waveformCache[path] = samples);
+      } on PlatformException catch (error) {
+        if (mounted) {
+          setState(() => _waveformErrors[path] = error.message ?? error.code);
+        }
+        debugPrint('Unable to extract audio waveform for $path: $error');
+      }
+    }
+  }
+
   Future<void> _syncVideoPlayerToPlayhead() async {
     if (!Platform.isAndroid) return;
-    final arolls = _proj.clips.where((c) => c.trackType == 'aroll' && _playhead >= c.start && _playhead < c.end).toList()
+    final activeClips = _proj.clips
+        .where((clip) =>
+            clip.trackType == 'aroll' &&
+            _playhead >= clip.start &&
+            _playhead < clip.end)
+        .toList()
       ..sort((a, b) => a.start.compareTo(b.start));
-    final active = arolls.isNotEmpty
-        ? arolls.first
-        : _proj.clips.where((c) => c.trackType == 'aroll').firstOrNull;
-    if (active == null || active.mediaUri.isEmpty || !File(active.mediaUri).existsSync()) return;
+    final active = activeClips.firstOrNull;
+    if (active == null ||
+        active.mediaUri.isEmpty ||
+        !File(active.mediaUri).existsSync()) {
+      final old = _vp;
+      if (old != null) {
+        _vp = null;
+        _vpMediaPath = null;
+        _vpPlaybackSpeed = 1.0;
+        old.removeListener(_onVideoPlayerValueChanged);
+        await old.dispose();
+        if (mounted) setState(() {});
+      }
+      await _syncBrollVideoControllers();
+      return;
+    }
 
     if (_vpMediaPath != active.mediaUri) {
       final old = _vp;
+      final ctrl = VideoPlayerController.file(
+        File(active.mediaUri),
+        videoPlayerOptions: const VideoPlayerOptions(mixWithOthers: true),
+      );
       _vpMediaPath = active.mediaUri;
-      final ctrl = VideoPlayerController.file(File(active.mediaUri));
       _vp = ctrl;
+      _vpPlaybackSpeed = 1.0;
       old?.removeListener(_onVideoPlayerValueChanged);
       await old?.dispose();
       try {
         await ctrl.initialize();
-        if (!mounted) return;
+        if (!mounted || !identical(_vp, ctrl)) {
+          await ctrl.dispose();
+          return;
+        }
         ctrl.addListener(_onVideoPlayerValueChanged);
         // Update clip duration if it was still default 10.0s on a longer/shorter real video
         final realDur = ctrl.value.duration.inMilliseconds / 1000.0;
@@ -199,18 +266,127 @@ class _EditorScreenState extends State<EditorScreen> {
           _saveProject();
         }
         await _seekVideoPlayer(_playhead);
+        if (_vpPlaybackSpeed != active.speed) {
+          await ctrl.setPlaybackSpeed(active.speed);
+          _vpPlaybackSpeed = active.speed;
+        }
         setState(() {});
-      } catch (_) {}
+      } on PlatformException catch (error) {
+        debugPrint('Unable to initialize video preview for ${active.mediaUri}: $error');
+        if (identical(_vp, ctrl)) {
+          _vp = null;
+          _vpMediaPath = null;
+          _vpPlaybackSpeed = 1.0;
+          await ctrl.dispose();
+          if (mounted) setState(() {});
+        }
+      }
     } else {
       await _seekVideoPlayer(_playhead);
+      if (_vpPlaybackSpeed != active.speed) {
+        await _vp?.setPlaybackSpeed(active.speed);
+        _vpPlaybackSpeed = active.speed;
+      }
     }
+    await _syncBrollVideoControllers();
+  }
+
+  Future<void> _syncBrollVideoControllers() async {
+    if (!Platform.isAndroid) return;
+    final active = _proj.clips
+        .where((clip) =>
+            clip.trackType == 'broll' &&
+            _playhead >= clip.start &&
+            _playhead < clip.end &&
+            clip.mediaUri.isNotEmpty &&
+            File(clip.mediaUri).existsSync())
+        .toList();
+    final activeIds = active.map((clip) => clip.id).toSet();
+    for (final id in _brollControllers.keys.toList()) {
+      if (activeIds.contains(id)) continue;
+      final controller = _brollControllers.remove(id)!;
+      _brollPlaybackSpeeds.remove(id);
+      await controller.dispose();
+    }
+
+    for (final clip in active) {
+      var controller = _brollControllers[clip.id];
+      if (controller == null) {
+        controller = VideoPlayerController.file(
+          File(clip.mediaUri),
+          videoPlayerOptions: const VideoPlayerOptions(mixWithOthers: true),
+        );
+        _brollControllers[clip.id] = controller;
+        _brollPlaybackSpeeds[clip.id] = 1.0;
+        try {
+          await controller.initialize();
+        } on PlatformException catch (error) {
+          debugPrint('Unable to initialize B-roll preview for ${clip.mediaUri}: $error');
+          await controller.dispose();
+          _brollControllers.remove(clip.id);
+          _brollPlaybackSpeeds.remove(clip.id);
+          continue;
+        }
+        if (!mounted || !identical(_brollControllers[clip.id], controller)) {
+          await controller.dispose();
+          _brollPlaybackSpeeds.remove(clip.id);
+          continue;
+        }
+        setState(() {});
+      }
+      if (!controller.value.isInitialized) continue;
+      if (_brollPlaybackSpeeds[clip.id] != clip.speed) {
+        await controller.setPlaybackSpeed(clip.speed);
+        _brollPlaybackSpeeds[clip.id] = clip.speed;
+      }
+      final volume = clip.muted
+          ? 0.0
+          : clip.volume.clamp(0.0, 1.0).toDouble();
+      if ((controller.value.volume - volume).abs() > 0.001) {
+        await controller.setVolume(volume);
+      }
+      if (_playing && controller.value.isPlaying) continue;
+      await controller.pause();
+      final sourceTime = clip.inPoint + (_playhead - clip.start) * clip.speed;
+      final milliseconds = (sourceTime * 1000)
+          .round()
+          .clamp(0, controller.value.duration.inMilliseconds)
+          .toInt();
+      await controller.seekTo(Duration(milliseconds: milliseconds));
+      if (_playing) await controller.play();
+    }
+  }
+
+  Widget _coverVideoFrame(VideoPlayerController controller) {
+    final size = controller.value.size;
+    final rotation = ((controller.value.rotationCorrection % 360) + 360) % 360;
+    final quarterTurns = (rotation ~/ 90) % 4;
+    final rotated = quarterTurns.isOdd;
+    return FittedBox(
+      fit: BoxFit.cover,
+      clipBehavior: Clip.hardEdge,
+      child: SizedBox(
+        width: rotated ? size.height : size.width,
+        height: rotated ? size.width : size.height,
+        child: OverflowBox(
+          alignment: Alignment.center,
+          minWidth: size.width,
+          maxWidth: size.width,
+          minHeight: size.height,
+          maxHeight: size.height,
+          child: VideoPlayer(controller),
+        ),
+      ),
+    );
   }
 
   Future<void> _seekVideoPlayer(double t) async {
     final ctrl = _vp;
     if (ctrl == null || !ctrl.value.isInitialized) return;
     final active = _proj.clips.where((c) => c.trackType == 'aroll' && t >= c.start && t < c.end).firstOrNull;
-    final localSec = active != null ? (active.inPoint + (t - active.start)) : t;
+    final localSec = active != null
+        ? active.inPoint + (t - active.start) * active.speed
+        : t;
     final ms = (localSec * 1000)
         .round()
         .clamp(0, ctrl.value.duration.inMilliseconds)
@@ -235,11 +411,14 @@ class _EditorScreenState extends State<EditorScreen> {
     if (active == null) return;
 
     final positionSec = ctrl.value.position.inMilliseconds / 1000.0;
-    final clipPosition = (positionSec - active.inPoint).clamp(0.0, active.end - active.start).toDouble();
+    final clipPosition = ((positionSec - active.inPoint) / active.speed)
+        .clamp(0.0, active.end - active.start)
+        .toDouble();
     final next = (active.start + clipPosition).clamp(0.0, _proj.durationSec).toDouble();
     if ((next - _playhead).abs() > 0.005) {
       setState(() => _playhead = next);
       _scrollTimelineTo(next);
+      _syncBrollVideoControllers();
     }
 
     if (next >= active.end || !ctrl.value.isPlaying) {
@@ -250,7 +429,10 @@ class _EditorScreenState extends State<EditorScreen> {
   void _pausePlayback() {
     _playTimer?.cancel();
     _vp?.pause();
-    if (_playing && mounted) setState(() => _playing = false);
+    if (_playing && mounted) {
+      setState(() => _playing = false);
+      _syncBrollVideoControllers();
+    }
   }
 
   void _stepFrame(int deltaFrames) {
@@ -279,13 +461,12 @@ class _EditorScreenState extends State<EditorScreen> {
           if (!mounted) return;
           await ctrl.play();
           controllerSynced = true;
-        } else {
-          await ctrl.play();
         }
       } else {
         _vp?.play();
       }
       setState(() => _playing = true);
+      _syncBrollVideoControllers();
       if (!controllerSynced) {
         _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
           if (!mounted) return;
@@ -297,6 +478,7 @@ class _EditorScreenState extends State<EditorScreen> {
             }
           });
           _scrollTimelineTo(_playhead);
+          _syncBrollVideoControllers();
         });
       }
     }
@@ -372,23 +554,33 @@ class _EditorScreenState extends State<EditorScreen> {
     final brightness = (clip?.brightness ?? 0.0).clamp(-1.0, 1.0).toDouble();
     var contrast = (clip?.contrast ?? 1.0).clamp(0.0, 3.0).toDouble();
     var saturation = (clip?.saturation ?? 1.0).clamp(0.0, 3.0).toDouble();
+    final warmth = (clip?.warmth ?? 0.0).clamp(-1.0, 1.0).toDouble();
     var redBias = brightness * 255.0;
     var greenBias = brightness * 255.0;
     var blueBias = brightness * 255.0;
 
-    if (lut.isNotEmpty) {
+    if (lut == 'builtin://teal_orange.cube') {
       contrast *= 1.05;
       saturation *= 1.05;
-      if (lut.contains('teal') || lut.contains('orange')) {
-        redBias += 5.0;
-        greenBias += 2.0;
-        blueBias -= 5.0;
-      } else if (lut.contains('kodak') || lut.contains('warm')) {
-        redBias += 7.0;
-        greenBias += 2.0;
-        blueBias -= 5.0;
-      }
+      redBias += 5.0;
+      greenBias += 2.0;
+      blueBias -= 5.0;
+    } else if (lut == 'builtin://kodak_2383.cube') {
+      contrast *= 1.05;
+      saturation *= 1.05;
+      redBias += 7.0;
+      greenBias += 2.0;
+      blueBias -= 5.0;
+    } else if (lut == 'builtin://glow.fs') {
+      contrast *= 0.94;
+      final glowBrightness = (brightness + 0.03).clamp(-1.0, 1.0).toDouble();
+      final brightnessDelta = (glowBrightness - brightness) * 255.0;
+      redBias += brightnessDelta;
+      greenBias += brightnessDelta;
+      blueBias += brightnessDelta;
     }
+    redBias += warmth * 20.4;
+    blueBias -= warmth * 20.4;
 
     final sr = (1.0 - saturation) * 0.213;
     final sg = (1.0 - saturation) * 0.715;
@@ -417,9 +609,34 @@ class _EditorScreenState extends State<EditorScreen> {
     Widget child,
     TimelineClip clip,
   ) {
-    return ColorFiltered(
-      colorFilter: ColorFilter.matrix(_previewColorMatrix(clip)),
-      child: child,
+    return _applyGradePreview(clip, child);
+  }
+
+  Widget _applyGradePreview(
+    TimelineClip clip,
+    Widget child, {
+    double effectOpacity = 1.0,
+  }) {
+    final vignette = clip.vignette.clamp(0.0, 1.0).toDouble() *
+        effectOpacity.clamp(0.0, 1.0).toDouble();
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ColorFiltered(
+          colorFilter: ColorFilter.matrix(
+            _previewColorMatrix(clip, effectOpacity: effectOpacity),
+          ),
+          child: child,
+        ),
+        if (vignette > 0.0)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _VignettePainter(vignette),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -427,11 +644,12 @@ class _EditorScreenState extends State<EditorScreen> {
     TimelineClip clip,
     Size canvasSize,
   ) {
+    final layout = TimelineClip.normalizeLayout(clip.layout);
     var left = 0.0;
     var top = 0.0;
     var right = 1.0;
     var bottom = 1.0;
-    switch (clip.layout) {
+    switch (layout) {
       case 'pip':
       case 'pip-circle':
         left = 0.52;
@@ -463,26 +681,32 @@ class _EditorScreenState extends State<EditorScreen> {
             .clamp(0, thumbnails.length - 1)
             .toInt();
     final thumbnail = thumbnails.isEmpty ? null : thumbnails[thumbnailIndex];
-    Widget frame = thumbnail == null
-        ? ColoredBox(
-            color: const Color(0xFF20232D),
-            child: Center(
-              child: Text(
-                clip.label,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white54, fontSize: 11),
-              ),
-            ),
-          )
-        : Image.file(
-            File(thumbnail),
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0xFF20232D)),
-          );
-    if (clip.layout == 'pip-circle') frame = ClipOval(child: frame);
+    final controller = _brollControllers[clip.id];
+    late final Widget frame;
+    if (controller != null && controller.value.isInitialized) {
+      frame = _coverVideoFrame(controller);
+    } else if (thumbnail != null) {
+      frame = Image.file(
+        File(thumbnail),
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0xFF20232D)),
+      );
+    } else {
+      frame = ColoredBox(
+        color: const Color(0xFF20232D),
+        child: Center(
+          child: Text(
+            clip.label,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white54, fontSize: 11),
+          ),
+        ),
+      );
+    }
     frame = _filterPreviewVideo(frame, clip);
+    if (layout == 'pip-circle') frame = ClipOval(child: frame);
     final animation = _previewAnimationValues(clip);
     return Positioned(
       left: canvasSize.width * left,
@@ -492,8 +716,8 @@ class _EditorScreenState extends State<EditorScreen> {
       child: ClipRect(
         child: Transform.translate(
           offset: Offset(
-            canvasSize.width * animation['dx']!,
-            canvasSize.height * animation['dy']!,
+            canvasSize.width * (clip.posX + animation['dx']!),
+            canvasSize.height * (clip.posY + animation['dy']!),
           ),
           child: Transform.rotate(
             angle: animation['rotation']!,
@@ -617,6 +841,7 @@ class _EditorScreenState extends State<EditorScreen> {
     await _saveProject();
     _syncVideoPlayerToPlayhead();
     _extractAllThumbnails();
+    _extractAllWaveforms();
   }
 
   void _splitAtPlayhead() {
@@ -633,11 +858,23 @@ class _EditorScreenState extends State<EditorScreen> {
       label: '${target.label} (2)',
       start: _playhead,
       end: origEnd,
-      inPoint: target.inPoint + (_playhead - target.start),
+      inPoint: target.inPoint + (_playhead - target.start) * target.speed,
       volume: target.volume,
       speed: target.speed,
       layout: target.layout,
       lutPath: target.lutPath,
+      brightness: target.brightness,
+      contrast: target.contrast,
+      saturation: target.saturation,
+      warmth: target.warmth,
+      vignette: target.vignette,
+      textContent: target.textContent,
+      textX: target.textX,
+      textY: target.textY,
+      fontSizeRatio: target.fontSizeRatio,
+      fontId: target.fontId,
+      textStyleId: target.textStyleId,
+      textAnimId: target.textAnimId,
       origin: target.origin,
     );
     _proj.clips.add(second);
@@ -753,7 +990,7 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
           label: (b['prompt'] as String?) ?? 'AI B-Roll ${i + 1}',
           start: (b['start'] as num?)?.toDouble() ?? (i * 3.0),
           end: (b['end'] as num?)?.toDouble() ?? (i * 3.0 + 3.0),
-          layout: (b['layout'] as String?) ?? 'pip',
+          layout: TimelineClip.normalizeLayout(b['layout']),
           transition: (b['transition'] as String?) ?? 'zoom_in',
           origin: ClipOrigin.ai,
         ));
@@ -938,11 +1175,17 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
       ExportResolution.p1440_2k => 1440,
       ExportResolution.p2160_4k => 2160,
     };
-    final aspect = _aspectValue(_proj.aspectRatio);
-    final height = aspect < 1 ? baseHeight / aspect : baseHeight.toDouble();
-    final width = aspect < 1 ? baseHeight.toDouble() : baseHeight * aspect;
-    final outputWidth = (width.round() ~/ 2) * 2;
-    final outputHeight = (height.round() ~/ 2) * 2;
+    final ratioParts = _proj.aspectRatio.split(':');
+    final widthUnits = int.tryParse(ratioParts.first) ?? 9;
+    final heightUnits =
+        int.tryParse(ratioParts.length > 1 ? ratioParts[1] : '') ?? 16;
+    final multiplierUnit =
+        widthUnits.isOdd || heightUnits.isOdd ? 2 : 1;
+    final multiplier =
+        ((baseHeight / heightUnits) / multiplierUnit).round() *
+            multiplierUnit;
+    final outputWidth = widthUnits * multiplier;
+    final outputHeight = heightUnits * multiplier;
     final safeTitle = _proj.title.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
     final outputName =
         '${safeTitle}_${DateTime.now().millisecondsSinceEpoch}.mp4';
@@ -1226,7 +1469,10 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                 if (ctrl != null && ctrl.value.isInitialized && videoClip != null) {
                   videoLayers.add(
                     FractionalTranslation(
-                      translation: Offset(animation['dx']!, animation['dy']!),
+                      translation: Offset(
+                        videoClip.posX + animation['dx']!,
+                        videoClip.posY + animation['dy']!,
+                      ),
                       child: Transform.rotate(
                         angle: animation['rotation']!,
                         child: Transform.scale(
@@ -1234,15 +1480,7 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                           child: Opacity(
                             opacity: animation['opacity']!,
                             child: _filterPreviewVideo(
-                              FittedBox(
-                                fit: BoxFit.cover,
-                                clipBehavior: Clip.hardEdge,
-                                child: SizedBox(
-                                  width: ctrl.value.size.width,
-                                  height: ctrl.value.size.height,
-                                  child: VideoPlayer(ctrl),
-                                ),
-                              ),
+                              _coverVideoFrame(ctrl),
                               videoClip,
                             ),
                           ),
@@ -1289,11 +1527,10 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                   children: videoLayers,
                 );
                 for (final adjustment in adj) {
-                  videoComposition = ColorFiltered(
-                    colorFilter: ColorFilter.matrix(
-                      _previewColorMatrix(adjustment, effectOpacity: adjustment.opacity),
-                    ),
-                    child: videoComposition,
+                  videoComposition = _applyGradePreview(
+                    adjustment,
+                    videoComposition,
+                    effectOpacity: adjustment.opacity,
                   );
                 }
                 return Stack(
@@ -1302,7 +1539,8 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                     Positioned.fill(child: videoComposition),
                     ...texts.map((clip) {
                       final text = clip.textContent.isEmpty ? clip.label : clip.textContent;
-                      final fontSize = canvasSize.height * 0.055;
+                      final fontSize = canvasSize.height *
+                          clip.fontSizeRatio.clamp(0.005, 0.5).toDouble();
                       final styleIndex =
                           ((int.tryParse(clip.textStyleId.split('_').last) ?? 1) - 1).clamp(0, 104).toInt();
                       final styleSlot = styleIndex % 25;
@@ -1390,8 +1628,8 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                       );
                       return Align(
                         alignment: Alignment(
-                          clip.posX * 2,
-                          (0.78 + clip.posY) * 2 - 1,
+                          clip.textX.clamp(0.0, 1.0).toDouble() * 2 - 1,
+                          clip.textY.clamp(0.0, 1.0).toDouble() * 2 - 1,
                         ),
                         child: Transform.translate(
                           offset: Offset(
@@ -2411,6 +2649,76 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       children: [
+        if (target.trackType == 'broll') _buildBrollLayoutPicker(target),
+        if (target.trackType == 'text') ...[
+          _buildSettingSlider(
+            'Text X',
+            target.textX.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.textX = value,
+          ),
+          _buildSettingSlider(
+            'Text Y',
+            target.textY.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.textY = value,
+          ),
+          _buildSettingSlider(
+            'Text Size',
+            target.fontSizeRatio.clamp(0.02, 0.15).toDouble(),
+            0.02,
+            0.15,
+            (value) => target.fontSizeRatio = value,
+          ),
+        ],
+        if (target.trackType == 'aroll' ||
+            target.trackType == 'broll' ||
+            target.trackType == 'adj') ...[
+          const Padding(
+            padding: EdgeInsets.only(top: 8, bottom: 2),
+            child: Text(
+              'Color',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+            ),
+          ),
+          _buildSettingSlider(
+            'Brightness',
+            target.brightness.clamp(-1.0, 1.0).toDouble(),
+            -1.0,
+            1.0,
+            (value) => target.brightness = value,
+          ),
+          _buildSettingSlider(
+            'Contrast',
+            target.contrast.clamp(0.0, 3.0).toDouble(),
+            0.0,
+            3.0,
+            (value) => target.contrast = value,
+          ),
+          _buildSettingSlider(
+            'Saturation',
+            target.saturation.clamp(0.0, 3.0).toDouble(),
+            0.0,
+            3.0,
+            (value) => target.saturation = value,
+          ),
+          _buildSettingSlider(
+            'Warmth',
+            target.warmth.clamp(-1.0, 1.0).toDouble(),
+            -1.0,
+            1.0,
+            (value) => target.warmth = value,
+          ),
+          _buildSettingSlider(
+            'Vignette',
+            target.vignette.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.vignette = value,
+          ),
+        ],
         Wrap(
           spacing: 6,
           runSpacing: 6,
@@ -2430,6 +2738,35 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                 label: '${target.label} copy',
                 start: target.end,
                 end: target.end + dur,
+                inPoint: target.inPoint,
+                volume: target.volume,
+                speed: target.speed,
+                muted: target.muted,
+                layout: target.layout,
+                transition: target.transition,
+                transitionDuration: target.transitionDuration,
+                inAnimation: target.inAnimation,
+                outAnimation: target.outAnimation,
+                comboAnimation: target.comboAnimation,
+                animDuration: target.animDuration,
+                lutPath: target.lutPath,
+                posX: target.posX,
+                posY: target.posY,
+                scale: target.scale,
+                rotation: target.rotation,
+                opacity: target.opacity,
+                brightness: target.brightness,
+                contrast: target.contrast,
+                saturation: target.saturation,
+                warmth: target.warmth,
+                vignette: target.vignette,
+                textContent: target.textContent,
+                textX: target.textX,
+                textY: target.textY,
+                fontSizeRatio: target.fontSizeRatio,
+                fontId: target.fontId,
+                textStyleId: target.textStyleId,
+                textAnimId: target.textAnimId,
               ));
               setState(() {});
               _saveProject();
@@ -2468,6 +2805,109 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
               ),
             ),
           ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBrollLayoutPicker(TimelineClip clip) {
+    const options = <(String, String)>[
+      ('Full', 'fullscreen'),
+      ('PIP', 'pip'),
+      ('PIP Circle', 'pip-circle'),
+      ('Split L/R', 'split-left'),
+      ('Split T/B', 'split-top'),
+    ];
+    final layout = TimelineClip.normalizeLayout(clip.layout);
+    final isHorizontalSplit =
+        layout == 'split-left' || layout == 'split-right';
+    final isVerticalSplit =
+        layout == 'split-top' || layout == 'split-bottom';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Overlay Layout',
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 4,
+            runSpacing: 2,
+            children: options.map((option) {
+              final selected = switch (option.$2) {
+                'split-left' => isHorizontalSplit,
+                'split-top' => isVerticalSplit,
+                _ => layout == option.$2,
+              };
+              return ChoiceChip(
+                label: Text(option.$1, style: const TextStyle(fontSize: 10)),
+                selected: selected,
+                onSelected: (_) {
+                  setState(() => clip.layout = option.$2);
+                  _saveProject();
+                },
+              );
+            }).toList(),
+          ),
+          if (isHorizontalSplit || isVerticalSplit)
+            Wrap(
+              spacing: 4,
+              children: (isHorizontalSplit
+                      ? <(String, String)>[
+                          ('Left', 'split-left'),
+                          ('Right', 'split-right'),
+                        ]
+                      : <(String, String)>[
+                          ('Top', 'split-top'),
+                          ('Bottom', 'split-bottom'),
+                        ])
+                  .map((option) => ChoiceChip(
+                        label: Text(option.$1, style: const TextStyle(fontSize: 10)),
+                        selected: layout == option.$2,
+                        onSelected: (_) {
+                          setState(() => clip.layout = option.$2);
+                          _saveProject();
+                        },
+                      ))
+                  .toList(),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSettingSlider(
+    String label,
+    double value,
+    double min,
+    double max,
+    ValueChanged<double> update,
+  ) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 76,
+          child: Text(label, style: const TextStyle(fontSize: 10)),
+        ),
+        Expanded(
+          child: Slider(
+            value: value,
+            min: min,
+            max: max,
+            onChanged: (next) => setState(() => update(next)),
+            onChangeEnd: (_) => _saveProject(),
+          ),
+        ),
+        SizedBox(
+          width: 34,
+          child: Text(
+            value.toStringAsFixed(2),
+            textAlign: TextAlign.end,
+            style: const TextStyle(fontSize: 9, color: Colors.white60),
+          ),
         ),
       ],
     );
@@ -2598,7 +3038,10 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
             .toDouble();
         final appliedDelta = nextStart - clip.start;
         clip.start = nextStart;
-        clip.inPoint = math.max(0.0, clip.inPoint + appliedDelta).toDouble();
+        clip.inPoint = math.max(
+          0.0,
+          clip.inPoint + appliedDelta * clip.speed,
+        ).toDouble();
       } else {
         clip.end = math.max(clip.start + 0.4, clip.end + deltaSeconds).toDouble();
       }
@@ -2671,8 +3114,11 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                               border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
                               borderRadius: BorderRadius.circular(8),
                             ),
-                            child: thumbs.isNotEmpty
-                                ? Row(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                if (thumbs.isNotEmpty)
+                                  Row(
                                     children: List.generate(
                                         (w / 48).ceil().clamp(1, 16).toInt(), (ti) {
                                       final path = thumbs[ti % thumbs.length];
@@ -2686,7 +3132,8 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                                       );
                                     }),
                                   )
-                                : Center(
+                                else
+                                  Center(
                                     child: Text(
                                       c.label,
                                       maxLines: 1,
@@ -2694,6 +3141,21 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                                       style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
                                     ),
                                   ),
+                                if (_waveformCache[c.mediaUri] case final samples?)
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: RepaintBoundary(
+                                        child: CustomPaint(
+                                          painter: _WaveformPainter(
+                                            samples,
+                                            Colors.white.withValues(alpha: 0.72),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -2765,18 +3227,46 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                       borderRadius: BorderRadius.circular(6),
                       border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
                     ),
-                    child: Row(
+                    child: Stack(
+                      fit: StackFit.expand,
                       children: [
-                        if (isAudio) const Icon(Icons.graphic_eq, size: 12, color: Colors.white70),
-                        if (isAudio) const SizedBox(width: 4),
-                        Expanded(
-                          child: Text(
-                            c.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
+                        if (_waveformCache[c.mediaUri] case final samples?)
+                          IgnorePointer(
+                            child: RepaintBoundary(
+                              child: CustomPaint(
+                                painter: _WaveformPainter(
+                                  samples,
+                                  Colors.white.withValues(alpha: isAudio ? 0.78 : 0.58),
+                                ),
+                              ),
+                            ),
                           ),
+                        Row(
+                          children: [
+                            if (isAudio) const Icon(Icons.graphic_eq, size: 12, color: Colors.white70),
+                            if (isAudio) const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                c.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
                         ),
+                        if (_waveformErrors[c.mediaUri] case final error?)
+                          Align(
+                            alignment: Alignment.topRight,
+                            child: Tooltip(
+                              message: error,
+                              child: const Icon(
+                                Icons.warning_amber_rounded,
+                                size: 10,
+                                color: Colors.amber,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -2792,4 +3282,77 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
       ),
     );
   }
+}
+
+class _VignettePainter extends CustomPainter {
+  final double strength;
+
+  const _VignettePainter(this.strength);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty || strength <= 0.0) return;
+    final alpha = (strength * 0.75 * 255).round().clamp(0, 255).toInt();
+    final rect = Rect.fromLTWH(0, 0, 1, 1);
+    final gradient = RadialGradient(
+      radius: 0.70710678,
+      colors: [
+        Colors.transparent,
+        Colors.transparent,
+        Color.fromARGB((alpha * 0.046875).round(), 0, 0, 0),
+        Color.fromARGB((alpha * 0.1875).round(), 0, 0, 0),
+        Color.fromARGB((alpha * 0.421875).round(), 0, 0, 0),
+        Color.fromARGB(alpha, 0, 0, 0),
+      ],
+      stops: const [0.0, 0.49497475, 0.61997475, 0.74497475, 0.86997475, 1.0],
+    ).createShader(rect);
+    canvas.save();
+    canvas.scale(size.width, size.height);
+    canvas.drawRect(rect, Paint()..shader = gradient);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _VignettePainter oldDelegate) =>
+      strength != oldDelegate.strength;
+}
+
+class _WaveformPainter extends CustomPainter {
+  final List<double> samples;
+  final Color color;
+
+  const _WaveformPainter(this.samples, this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (samples.isEmpty || size.isEmpty) return;
+    final barCount =
+        math.min(samples.length, math.max(1, size.width.floor())).toInt();
+    final barWidth = math.max(1.0, size.width / barCount * 0.6).toDouble();
+    final centerY = size.height / 2;
+    final paint = Paint()
+      ..color = color
+      ..isAntiAlias = false;
+    for (var index = 0; index < barCount; index++) {
+      final start = (index * samples.length / barCount).floor();
+      final end = ((index + 1) * samples.length / barCount)
+          .ceil()
+          .clamp(start + 1, samples.length)
+          .toInt();
+      var peak = 0.0;
+      for (var sampleIndex = start; sampleIndex < end; sampleIndex++) {
+        peak = math.max(peak, samples[sampleIndex].clamp(0.0, 1.0).toDouble());
+      }
+      final height = math.max(1.0, peak * size.height * 0.8).toDouble();
+      final x = (index + 0.5) * size.width / barCount;
+      canvas.drawRect(
+        Rect.fromLTWH(x - barWidth / 2, centerY - height / 2, barWidth, height),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
+      !identical(samples, oldDelegate.samples) || color != oldDelegate.color;
 }

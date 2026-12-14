@@ -7,6 +7,9 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
@@ -16,18 +19,24 @@ import io.flutter.plugin.common.MethodChannel
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteOrder
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.abs
 import kotlin.random.Random
 
 class MainActivity : FlutterActivity() {
     private val channelName = "executer_pro/media"
     private val exportProgressChannelName = "executer_pro/export_progress"
     private var mediaPlayer: MediaPlayer? = null
+    private val audioWaveformCache = object : LinkedHashMap<String, List<Double>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Double>>?) =
+            size > 64
+    }
     @Volatile private var stopSynth = false
     @Volatile private var exportProgressSink: EventChannel.EventSink? = null
     @Volatile private var exportInProgress = false
@@ -79,6 +88,24 @@ class MainActivity : FlutterActivity() {
                         thread {
                             val paths = extractFrames(videoPath, outDir, count)
                             runOnUiThread { result.success(paths) }
+                        }
+                    }
+                    "extractAudioWaveform" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val samples = call.argument<Int>("samples") ?: 256
+                        thread(name = "executer-audio-waveform") {
+                            try {
+                                val waveform = extractAudioWaveform(path, samples)
+                                runOnUiThread { result.success(waveform) }
+                            } catch (error: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "AUDIO_WAVEFORM_FAILED",
+                                        error.message ?: "Audio waveform extraction failed.",
+                                        null,
+                                    )
+                                }
+                            }
                         }
                     }
                     "previewAudio" -> {
@@ -146,6 +173,243 @@ class MainActivity : FlutterActivity() {
                 retriever.release()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun extractAudioWaveform(path: String, samples: Int): List<Double> {
+        require(path.isNotBlank()) { "A media file path is required." }
+        require(samples in 1..8192) { "Waveform samples must be between 1 and 8192." }
+        val sourceFile = File(path)
+        val cacheKey = "$path:${sourceFile.length()}:${sourceFile.lastModified()}:$samples"
+        synchronized(audioWaveformCache) {
+            audioWaveformCache[cacheKey]?.let { return it }
+        }
+
+        val extractor = MediaExtractor()
+        var descriptor: android.os.ParcelFileDescriptor? = null
+        var decoder: MediaCodec? = null
+        try {
+            val uri = Uri.parse(path)
+            descriptor = when (uri.scheme) {
+                "content" -> {
+                    val opened = contentResolver.openFileDescriptor(uri, "r")
+                        ?: error("Unable to open audio media URI: $path")
+                    extractor.setDataSource(opened.fileDescriptor)
+                    opened
+                }
+                "file" -> {
+                    extractor.setDataSource(uri.path ?: path)
+                    null
+                }
+                else -> {
+                    extractor.setDataSource(path)
+                    null
+                }
+            }
+
+            var audioTrack = -1
+            var format: MediaFormat? = null
+            for (index in 0 until extractor.trackCount) {
+                val candidate = extractor.getTrackFormat(index)
+                if (candidate.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    audioTrack = index
+                    format = candidate
+                    break
+                }
+            }
+            if (audioTrack < 0 || format == null) {
+                val silent = List(samples) { 0.0 }
+                synchronized(audioWaveformCache) { audioWaveformCache[cacheKey] = silent }
+                return silent
+            }
+
+            val mime = format.getString(MediaFormat.KEY_MIME)
+                ?: error("The audio track has no decoder MIME type.")
+            val durationUs = (if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                format.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                readAudioDurationUs(path)
+            }).coerceAtLeast(1L)
+            var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                44100
+            }
+            var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                1
+            }
+            var pcmEncoding = if (Build.VERSION.SDK_INT >= 24 &&
+                format.containsKey(MediaFormat.KEY_PCM_ENCODING)
+            ) {
+                format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            val peaks = DoubleArray(samples)
+            var expectedFrames = (durationUs.toDouble() * sampleRate / 1_000_000.0)
+                .toLong()
+                .coerceAtLeast(1L)
+            var frameIndex = 0L
+
+            extractor.selectTrack(audioTrack)
+            val activeDecoder = MediaCodec.createDecoderByType(mime)
+            decoder = activeDecoder
+            activeDecoder.configure(format, null, null, 0)
+            activeDecoder.start()
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inputIndex = activeDecoder.dequeueInputBuffer(10_000)
+                    if (inputIndex >= 0) {
+                        val inputBuffer = activeDecoder.getInputBuffer(inputIndex)
+                            ?: error("Audio decoder returned an empty input buffer.")
+                        val sampleTimeUs = extractor.sampleTime
+                        if (sampleTimeUs < 0L) {
+                            activeDecoder.queueInputBuffer(
+                                inputIndex,
+                                0,
+                                0,
+                                durationUs,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputDone = true
+                        } else {
+                            val size = extractor.readSampleData(inputBuffer, 0)
+                            if (size < 0) {
+                                activeDecoder.queueInputBuffer(
+                                    inputIndex,
+                                    0,
+                                    0,
+                                    durationUs,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                                inputDone = true
+                            } else {
+                                activeDecoder.queueInputBuffer(
+                                    inputIndex,
+                                    0,
+                                    size,
+                                    sampleTimeUs,
+                                    extractor.sampleFlags,
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                when (val outputIndex = activeDecoder.dequeueOutputBuffer(info, 10_000)) {
+                    MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outputFormat = activeDecoder.outputFormat
+                        sampleRate = outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channels = outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        pcmEncoding = if (Build.VERSION.SDK_INT >= 24 &&
+                            outputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                        ) {
+                            outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        } else {
+                            AudioFormat.ENCODING_PCM_16BIT
+                        }
+                        expectedFrames = (durationUs.toDouble() * sampleRate / 1_000_000.0)
+                            .toLong()
+                            .coerceAtLeast(1L)
+                    }
+                    else -> if (outputIndex >= 0) {
+                        val endOfStream =
+                            info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        if (info.size > 0 &&
+                            info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                        ) {
+                            val buffer = activeDecoder.getOutputBuffer(outputIndex)
+                                ?: error("Audio decoder returned an empty PCM buffer.")
+                            buffer.order(ByteOrder.LITTLE_ENDIAN)
+                            val bytesPerSample = when (pcmEncoding) {
+                                AudioFormat.ENCODING_PCM_8BIT -> 1
+                                AudioFormat.ENCODING_PCM_16BIT -> 2
+                                AudioFormat.ENCODING_PCM_FLOAT -> 4
+                                AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+                                AudioFormat.ENCODING_PCM_32BIT -> 4
+                                else -> error("Unsupported decoded PCM encoding: $pcmEncoding.")
+                            }
+                            val frameBytes = bytesPerSample * channels.coerceAtLeast(1)
+                            val end = info.offset + info.size
+                            var offset = info.offset
+                            while (offset + frameBytes <= end) {
+                                var peak = 0.0
+                                for (channel in 0 until channels.coerceAtLeast(1)) {
+                                    val sampleOffset = offset + channel * bytesPerSample
+                                    val value = when (pcmEncoding) {
+                                        AudioFormat.ENCODING_PCM_8BIT ->
+                                            ((buffer.get(sampleOffset).toInt() and 0xff) - 128) / 128.0
+                                        AudioFormat.ENCODING_PCM_16BIT ->
+                                            buffer.getShort(sampleOffset).toDouble() / 32768.0
+                                        AudioFormat.ENCODING_PCM_FLOAT ->
+                                            buffer.getFloat(sampleOffset).toDouble()
+                                        AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                            val raw = (buffer.get(sampleOffset).toInt() and 0xff) or
+                                                ((buffer.get(sampleOffset + 1).toInt() and 0xff) shl 8) or
+                                                ((buffer.get(sampleOffset + 2).toInt() and 0xff) shl 16)
+                                            val signed = if (raw and 0x800000 != 0) {
+                                                raw or -0x1000000
+                                            } else {
+                                                raw
+                                            }
+                                            signed / 8388608.0
+                                        }
+                                        AudioFormat.ENCODING_PCM_32BIT ->
+                                            buffer.getInt(sampleOffset) / 2147483648.0
+                                        else -> 0.0
+                                    }
+                                    peak = maxOf(peak, abs(value).coerceIn(0.0, 1.0))
+                                }
+                                val bucket = (frameIndex.toDouble() * samples / expectedFrames)
+                                    .toInt()
+                                    .coerceIn(0, samples - 1)
+                                peaks[bucket] = maxOf(peaks[bucket], peak)
+                                frameIndex++
+                                offset += frameBytes
+                            }
+                        }
+                        activeDecoder.releaseOutputBuffer(outputIndex, false)
+                        outputDone = endOfStream
+                    }
+                }
+            }
+            val result = peaks.toList()
+            synchronized(audioWaveformCache) { audioWaveformCache[cacheKey] = result }
+            return result
+        } finally {
+            try {
+                decoder?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                decoder?.release()
+            } catch (_: Exception) {
+            }
+            extractor.release()
+            descriptor?.close()
+        }
+    }
+
+    private fun readAudioDurationUs(path: String): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            val uri = Uri.parse(path)
+            when (uri.scheme) {
+                "content" -> retriever.setDataSource(this, uri)
+                "file" -> retriever.setDataSource(uri.path ?: path)
+                else -> retriever.setDataSource(path)
+            }
+            (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 1L) * 1000L
+        } finally {
+            retriever.release()
         }
     }
 

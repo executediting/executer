@@ -55,6 +55,30 @@ class KeyframePoint {
 }
 
 class TimelineClip {
+  static const videoLayouts = <String>[
+    'fullscreen',
+    'pip',
+    'pip-circle',
+    'split-left',
+    'split-right',
+    'split-top',
+    'split-bottom',
+  ];
+
+  static String normalizeLayout(Object? value) {
+    final normalizedLayout = switch (value) {
+      'full' => 'fullscreen',
+      'pip_circle' => 'pip-circle',
+      'split_left' => 'split-left',
+      'split_right' => 'split-right',
+      'split_top' => 'split-top',
+      'split_bottom' => 'split-bottom',
+      final String rawLayout => rawLayout,
+      _ => 'fullscreen',
+    };
+    return videoLayouts.contains(normalizedLayout) ? normalizedLayout : 'fullscreen';
+  }
+
   final String id;
   final String trackType; // aroll | broll | adj | bgm | sfx | text
   final String mediaUri;
@@ -82,7 +106,12 @@ class TimelineClip {
   double brightness;
   double contrast;
   double saturation;
+  double warmth;
+  double vignette;
   String textContent;
+  double textX;
+  double textY;
+  double fontSizeRatio;
   String fontId;
   String textStyleId;
   String textAnimId;
@@ -117,7 +146,12 @@ class TimelineClip {
     this.brightness = 0.0,
     this.contrast = 1.0,
     this.saturation = 1.0,
+    this.warmth = 0.0,
+    this.vignette = 0.0,
     this.textContent = '',
+    this.textX = 0.5,
+    this.textY = 0.78,
+    this.fontSizeRatio = 0.055,
     this.fontId = 'font_001',
     this.textStyleId = 'tstyle_001',
     this.textAnimId = 'tanim_001',
@@ -155,7 +189,12 @@ class TimelineClip {
         'brightness': brightness,
         'contrast': contrast,
         'saturation': saturation,
+        'warmth': warmth,
+        'vignette': vignette,
         'textContent': textContent,
+        'textX': textX,
+        'textY': textY,
+        'fontSizeRatio': fontSizeRatio,
         'fontId': fontId,
         'textStyleId': textStyleId,
         'textAnimId': textAnimId,
@@ -175,7 +214,7 @@ class TimelineClip {
         speed: (j['speed'] as num?)?.toDouble() ?? 1.0,
         muted: (j['muted'] as bool?) ?? false,
         duckingEnabled: (j['duckingEnabled'] as bool?) ?? true,
-        layout: (j['layout'] as String?) ?? 'fullscreen',
+        layout: normalizeLayout(j['layout']),
         transition: (j['transition'] as String?) ?? 'cut',
         transitionDuration: (j['transitionDuration'] as num?)?.toDouble() ?? 0.5,
         inAnimation: (j['inAnimation'] as String?) ?? '',
@@ -191,7 +230,18 @@ class TimelineClip {
         brightness: (j['brightness'] as num?)?.toDouble() ?? 0.0,
         contrast: (j['contrast'] as num?)?.toDouble() ?? 1.0,
         saturation: (j['saturation'] as num?)?.toDouble() ?? 1.0,
+        warmth: (j['warmth'] as num?)?.toDouble() ?? 0.0,
+        vignette: (j['vignette'] as num?)?.toDouble() ?? 0.0,
         textContent: (j['textContent'] as String?) ?? '',
+        textX: (j['textX'] as num?)?.toDouble() ??
+            (j['trackType'] == 'text'
+                ? 0.5 + ((j['posX'] as num?)?.toDouble() ?? 0.0)
+                : 0.5),
+        textY: (j['textY'] as num?)?.toDouble() ??
+            (j['trackType'] == 'text'
+                ? 0.78 + ((j['posY'] as num?)?.toDouble() ?? 0.0)
+                : 0.78),
+        fontSizeRatio: (j['fontSizeRatio'] as num?)?.toDouble() ?? 0.055,
         fontId: (j['fontId'] as String?) ?? 'font_001',
         textStyleId: (j['textStyleId'] as String?) ?? 'tstyle_001',
         textAnimId: (j['textAnimId'] as String?) ?? 'tanim_001',
@@ -203,6 +253,8 @@ class TimelineClip {
 }
 
 class VideoProject {
+  static const aspectRatios = <String>['16:9', '9:16', '1:1', '4:5', '21:9'];
+
   final String id;
   String title;
   DateTime updatedAt;
@@ -259,7 +311,9 @@ class VideoProject {
         id: j['id'] as String,
         title: (j['title'] as String?) ?? 'Untitled Project',
         updatedAt: DateTime.tryParse((j['updatedAt'] as String?) ?? '') ?? DateTime.now(),
-        aspectRatio: (j['aspectRatio'] as String?) ?? '9:16',
+        aspectRatio: aspectRatios.contains(j['aspectRatio'])
+            ? j['aspectRatio'] as String
+            : '9:16',
         proxyMode: ProxyMode.values.firstWhere((e) => e.name == j['proxyMode'], orElse: () => ProxyMode.auto),
         exportResolution: ExportResolution.values.firstWhere((e) => e.name == j['exportResolution'], orElse: () => ExportResolution.p1080),
         exportFps: (j['exportFps'] as num?)?.toInt() ?? 30,
