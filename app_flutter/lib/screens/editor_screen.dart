@@ -245,7 +245,7 @@ class _EditorScreenState extends State<EditorScreen> {
       final old = _vp;
       final ctrl = VideoPlayerController.file(
         File(active.mediaUri),
-        videoPlayerOptions: const VideoPlayerOptions(mixWithOthers: true),
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
       );
       _vpMediaPath = active.mediaUri;
       _vp = ctrl;
@@ -314,7 +314,7 @@ class _EditorScreenState extends State<EditorScreen> {
       if (controller == null) {
         controller = VideoPlayerController.file(
           File(clip.mediaUri),
-          videoPlayerOptions: const VideoPlayerOptions(mixWithOthers: true),
+          videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
         );
         _brollControllers[clip.id] = controller;
         _brollPlaybackSpeeds[clip.id] = 1.0;
@@ -682,7 +682,7 @@ class _EditorScreenState extends State<EditorScreen> {
             .toInt();
     final thumbnail = thumbnails.isEmpty ? null : thumbnails[thumbnailIndex];
     final controller = _brollControllers[clip.id];
-    late final Widget frame;
+    Widget frame;
     if (controller != null && controller.value.isInitialized) {
       frame = _coverVideoFrame(controller);
     } else if (thumbnail != null) {
