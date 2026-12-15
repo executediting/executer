@@ -45,6 +45,16 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
+private fun normalizeLayout(layout: String): String = when (layout) {
+    "full" -> "fullscreen"
+    "pip_circle" -> "pip-circle"
+    "split_left" -> "split-left"
+    "split_right" -> "split-right"
+    "split_top" -> "split-top"
+    "split_bottom" -> "split-bottom"
+    else -> layout
+}
+
 internal class VideoExporter(
     private val context: Context,
     private val onProgress: (Double) -> Unit,
@@ -624,16 +634,6 @@ internal class VideoExporter(
             } catch (_: Exception) {
             }
         }
-    }
-
-    private fun normalizeLayout(layout: String): String = when (layout) {
-        "full" -> "fullscreen"
-        "pip_circle" -> "pip-circle"
-        "split_left" -> "split-left"
-        "split_right" -> "split-right"
-        "split_top" -> "split-top"
-        "split_bottom" -> "split-bottom"
-        else -> layout
     }
 
     private fun normalizeVideoRotation(degrees: Int): Int {
