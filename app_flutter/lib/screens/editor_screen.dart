@@ -849,11 +849,11 @@ class _EditorScreenState extends State<EditorScreen> {
   String _nextTimelineId(String prefix) {
     var index = 1;
     while (_proj.clips.any(
-      (clip) => clip.id == '$prefix_${index.toString().padLeft(2, '0')}',
+      (clip) => clip.id == '${prefix}_${index.toString().padLeft(2, '0')}',
     )) {
       index++;
     }
-    return '$prefix_${index.toString().padLeft(2, '0')}';
+    return '${prefix}_${index.toString().padLeft(2, '0')}';
   }
 
   String _timelineIdPrefix(String trackType) => switch (trackType) {
@@ -3176,21 +3176,21 @@ Feedback: $feedback''';
             fillColor: Color(0xFF0E1016),
             border: OutlineInputBorder(),
           ),
-          const SizedBox(height: 6),
-          TextField(
-            controller: _aiCustomNoteCtrl,
-            style: const TextStyle(fontSize: 11),
-            decoration: const InputDecoration(
-              hintText: 'Custom note / creative direction (optional)...',
-              isDense: true,
-              filled: true,
-              fillColor: Color(0xFF0E1016),
-              border: OutlineInputBorder(),
-            ),
-            onChanged: (value) {
-              _proj.aiCustomNote = value;
-            },
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: _aiCustomNoteCtrl,
+          style: const TextStyle(fontSize: 11),
+          decoration: const InputDecoration(
+            hintText: 'Custom note / creative direction (optional)...',
+            isDense: true,
+            filled: true,
+            fillColor: Color(0xFF0E1016),
+            border: OutlineInputBorder(),
           ),
+          onChanged: (value) {
+            _proj.aiCustomNote = value;
+          },
         ),
         const SizedBox(height: 10),
         const Text('2. Gemini JSON Recipe', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF38BDF8))),

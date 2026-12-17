@@ -130,7 +130,7 @@ class TimelineClip {
 
   final String id;
   final String trackType; // aroll | broll | adj | bgm | sfx | text
-  final String mediaUri;
+  String mediaUri;
   String label;
   double start;
   double end;

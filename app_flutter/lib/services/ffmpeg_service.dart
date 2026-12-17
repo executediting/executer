@@ -103,7 +103,9 @@ class FFmpegService {
       throw StateError(output ?? 'FFprobe could not read media information ($returnCode).');
     }
 
-    final properties = information.getAllProperties() ?? <String, dynamic>{};
+    final properties = Map<String, dynamic>.from(
+      information.getAllProperties() ?? const <dynamic, dynamic>{},
+    );
     final streams = properties['streams'];
     var width = 0;
     var height = 0;

@@ -455,13 +455,13 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
           var index = 1;
           final prefix = isImage ? 'img' : 'clip';
           while (proj.clips.any(
-            (clip) => clip.id == '$prefix_${index.toString().padLeft(2, '0')}',
+            (clip) => clip.id == '${prefix}_${index.toString().padLeft(2, '0')}',
           )) {
             index++;
           }
           final duration = media.durationSec;
           proj.clips.add(TimelineClip(
-            id: '$prefix_${index.toString().padLeft(2, '0')}',
+            id: '${prefix}_${index.toString().padLeft(2, '0')}',
             trackType: isImage ? 'image' : 'aroll',
             mediaUri: path,
             label: file.name,
