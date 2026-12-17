@@ -3,6 +3,7 @@ package com.executor.studio
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -80,6 +81,36 @@ internal class VideoExporter(
         fun number(key: String, default: Double) = (data[key] as? Number)?.toDouble() ?: default
         fun string(key: String, default: String = "") = data[key] as? String ?: default
         fun bool(key: String, default: Boolean = false) = data[key] as? Boolean ?: default
+        fun sourceTimeAt(time: Double): Double {
+            val elapsed = (time - start).coerceIn(0.0, duration)
+            val points = (data["speedCurve"] as? List<*>)?.mapNotNull { item ->
+                val point = item as? Map<*, *> ?: return@mapNotNull null
+                val pointTime = (point["time"] as? Number)?.toDouble() ?: return@mapNotNull null
+                val value = (point["value"] as? Number)?.toDouble() ?: return@mapNotNull null
+                if (!pointTime.isFinite() || !value.isFinite() || value <= 0.0) null
+                else pointTime.coerceIn(0.0, duration) to value
+            }?.sortedBy { it.first } ?: emptyList()
+            if (points.isEmpty()) return inPoint + elapsed * speed
+
+            var sourceOffset = 0.0
+            var previousTime = 0.0
+            var previousSpeed = speed
+            for ((pointTime, pointSpeed) in points) {
+                if (pointTime <= previousTime) {
+                    previousSpeed = pointSpeed
+                    continue
+                }
+                val segmentEnd = minOf(elapsed, pointTime)
+                val progress = (segmentEnd - previousTime) / (pointTime - previousTime)
+                val endSpeed = previousSpeed + (pointSpeed - previousSpeed) * progress
+                sourceOffset += (previousSpeed + endSpeed) * 0.5 * (segmentEnd - previousTime)
+                if (elapsed <= pointTime) return inPoint + sourceOffset
+                previousTime = pointTime
+                previousSpeed = pointSpeed
+            }
+            if (elapsed > previousTime) sourceOffset += (elapsed - previousTime) * previousSpeed
+            return inPoint + sourceOffset
+        }
 
         fun animationTransform(time: Double): AnimationTransform {
             val elapsed = (time - start).coerceIn(0.0, duration)
@@ -189,7 +220,7 @@ internal class VideoExporter(
         val clips = input.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             val type = map["trackType"] as? String ?: return@mapNotNull null
-            if (type !in setOf("aroll", "broll", "adj", "bgm", "sfx", "text")) return@mapNotNull null
+            if (type !in setOf("aroll", "broll", "image", "adj", "bgm", "sfx", "text")) return@mapNotNull null
             val start = (map["start"] as? Number)?.toDouble() ?: 0.0
             val end = (map["end"] as? Number)?.toDouble() ?: 0.0
             val inPoint = (map["inPoint"] as? Number)?.toDouble() ?: 0.0
@@ -199,18 +230,18 @@ internal class VideoExporter(
             }
             val path = map["mediaUri"] as? String ?: ""
             val layout = normalizeLayout(map["layout"] as? String ?: "fullscreen")
-            require(type != "aroll" && type != "broll" || layout in setOf(
+            require(type !in setOf("aroll", "broll", "image") || layout in setOf(
                 "fullscreen", "pip", "pip-circle", "split-left", "split-right", "split-top", "split-bottom",
             )) { "Unsupported video layout '${map["layout"]}'." }
             Clip(map, type, start, end, inPoint, speed, path)
-        }.sortedWith(compareBy<Clip> { it.start }.thenBy { if (it.type == "aroll") 0 else 1 })
+        }.sortedWith(compareBy<Clip> { it.start }.thenBy { if (it.type == "aroll" || it.type == "image") 0 else 1 })
         require(clips.isNotEmpty()) { "There are no timeline clips to export." }
         val duration = clips.maxOf { it.end }
         val frameCount = ceil(duration * fps).toLong().coerceAtLeast(1)
         require(frameCount <= Int.MAX_VALUE) { "The timeline is too long to export on this device." }
-        val videoClips = clips.filter { it.type == "aroll" || it.type == "broll" }
+        val videoClips = clips.filter { it.type == "aroll" || it.type == "broll" || it.type == "image" }
             .filter { isLocalMediaSource(it.path) }
-            .sortedWith(compareBy<Clip> { if (it.type == "aroll") 0 else 1 }.thenBy { it.start })
+            .sortedWith(compareBy<Clip> { if (it.type == "aroll" || it.type == "image") 0 else 1 }.thenBy { it.start })
         val audioClips = clips.filter { it.type in setOf("aroll", "broll", "bgm", "sfx") }
             .filter { isLocalMediaSource(it.path) }
         val workDir = File(context.cacheDir, "executer-export-${System.nanoTime()}").apply {
@@ -304,12 +335,14 @@ internal class VideoExporter(
                     }
                     val active = videos.filter { time >= it.start && time < it.end }
                     for (clip in active) {
-                        val sourceTime = clip.inPoint + (time - clip.start) * clip.speed
+                        val sourceTime = clip.sourceTimeAt(time)
                         val decoder = decoderByClip.getOrPut(clip) {
                             GpuVideoDecoder(
                                 clip,
                                 renderer.createExternalTexture(),
                                 renderer.createBitmapTexture(),
+                                w,
+                                h,
                             )
                         }
                         if (decoder.renderAt((sourceTime * 1_000_000).toLong())) {
@@ -322,6 +355,13 @@ internal class VideoExporter(
                     overlay.eraseColor(Color.TRANSPARENT)
                     drawTexts(overlayCanvas, allClips, time, w, h)
                     drawTransitionOverlays(overlayCanvas, active, time, w, h)
+                    val letterboxRatio = active
+                        .mapNotNull { (it.data["letterboxRatio"] as? Number)?.toDouble() }
+                        .filter { it > 0.0 }
+                        .maxOrNull() ?: 0.0
+                    if (letterboxRatio > 0.0) {
+                        drawLetterboxBars(overlayCanvas, w, h, letterboxRatio)
+                    }
                     renderer.drawOverlay(overlay)
                     renderer.finish(frame * 1_000_000L / fps)
                     drainVideoEncoder(encoder, muxer, muxState, endOfStream = false)
@@ -645,6 +685,8 @@ internal class VideoExporter(
         private val clip: Clip,
         val textureId: Int,
         val bitmapTextureId: Int,
+        private val outputWidth: Int,
+        private val outputHeight: Int,
     ) : AutoCloseable {
         private val extractor = MediaExtractor()
         private var descriptor: android.os.ParcelFileDescriptor? = null
@@ -653,6 +695,9 @@ internal class VideoExporter(
         private var texture: SurfaceTexture? = null
         private var retriever: MediaMetadataRetriever? = null
         private var bitmapFrame: Bitmap? = null
+        private var staticImage = false
+        var bitmapTextureUploaded = false
+            private set
         private val callbackThread = HandlerThread("executer-frame-${clip.start.toLong()}").apply { start() }
         private val frameLock = Object()
         private var frameAvailable = false
@@ -684,61 +729,101 @@ internal class VideoExporter(
 
         init {
             try {
-                descriptor = setExtractorSource(extractor, clip.path)
-                var videoTrack = -1
-                for (i in 0 until extractor.trackCount) {
-                    if (extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                        videoTrack = i
-                        break
-                    }
-                }
-                require(videoTrack >= 0) { "Video clip '${clip.string("label", clip.path)}' has no video track." }
-                val format = extractor.getTrackFormat(videoTrack)
-                val mime = format.getString(MediaFormat.KEY_MIME)
-                    ?: error("Video clip '${clip.string("label", clip.path)}' has no decoder MIME type.")
-                val sourceDurationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
-                    format.getLong(MediaFormat.KEY_DURATION)
-                } else Long.MAX_VALUE
-                this.sourceDurationUs = sourceDurationUs.coerceAtLeast(0L)
-                val maxSourceTimeUs = (this.sourceDurationUs - 1_000L).coerceAtLeast(0L)
-                sourceStartUs = requestedSourceStartUs.coerceIn(0L, maxSourceTimeUs)
-                sourceStartWasClamped = requestedSourceStartUs > maxSourceTimeUs
-                val requestedEndUs = requestedSourceStartUs + requestedSourceSpanUs
-                sourceEndUs = minOf(requestedEndUs, this.sourceDurationUs)
-                extractor.selectTrack(videoTrack)
-                extractor.seekTo(sourceStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                videoWidth = format.getInteger(MediaFormat.KEY_WIDTH)
-                videoHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
-                val formatRotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) {
-                    format.getInteger(MediaFormat.KEY_ROTATION)
+                val extension = clip.path.substringBefore('?').substringAfterLast('.', "").lowercase()
+                if (extension in setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")) {
+                    val uri = Uri.parse(clip.path)
+                    val bitmap = decodeStillImage(uri)
+                        ?: error("Unable to decode image '${clip.string("label", clip.path)}'.")
+                    staticImage = true
+                    usingBitmapFallback = true
+                    bitmapFrame = bitmap
+                    videoWidth = bitmap.width
+                    videoHeight = bitmap.height
+                    rotationDegrees = 0
+                    sourceDurationUs = (clip.duration * clip.speed * 1_000_000).toLong()
+                    sourceEndUs = sourceDurationUs
                 } else {
-                    0
-                }
-                val metadataRotation = readVideoRotation(clip.path)
-                rotationDegrees = normalizeVideoRotation(
-                    if (metadataRotation != 0) metadataRotation else formatRotation,
-                )
-                texture = SurfaceTexture(textureId).apply {
-                    setDefaultBufferSize(videoWidth, videoHeight)
-                    setOnFrameAvailableListener({
-                        synchronized(frameLock) {
-                            frameAvailable = true
-                            decodedFrameCount++
-                            frameLock.notifyAll()
+                    descriptor = setExtractorSource(extractor, clip.path)
+                    var videoTrack = -1
+                    for (i in 0 until extractor.trackCount) {
+                        if (extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                            videoTrack = i
+                            break
                         }
-                    }, Handler(callbackThread.looper))
+                    }
+                    require(videoTrack >= 0) { "Video clip '${clip.string("label", clip.path)}' has no video track." }
+                    val format = extractor.getTrackFormat(videoTrack)
+                    val mime = format.getString(MediaFormat.KEY_MIME)
+                        ?: error("Video clip '${clip.string("label", clip.path)}' has no decoder MIME type.")
+                    val sourceDurationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                        format.getLong(MediaFormat.KEY_DURATION)
+                    } else Long.MAX_VALUE
+                    this.sourceDurationUs = sourceDurationUs.coerceAtLeast(0L)
+                    val maxSourceTimeUs = (this.sourceDurationUs - 1_000L).coerceAtLeast(0L)
+                    sourceStartUs = requestedSourceStartUs.coerceIn(0L, maxSourceTimeUs)
+                    sourceStartWasClamped = requestedSourceStartUs > maxSourceTimeUs
+                    val requestedEndUs = requestedSourceStartUs + requestedSourceSpanUs
+                    sourceEndUs = minOf(requestedEndUs, this.sourceDurationUs)
+                    extractor.selectTrack(videoTrack)
+                    extractor.seekTo(sourceStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    videoWidth = format.getInteger(MediaFormat.KEY_WIDTH)
+                    videoHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
+                    val formatRotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+                        format.getInteger(MediaFormat.KEY_ROTATION)
+                    } else {
+                        0
+                    }
+                    val metadataRotation = readVideoRotation(clip.path)
+                    rotationDegrees = normalizeVideoRotation(
+                        if (metadataRotation != 0) metadataRotation else formatRotation,
+                    )
+                    texture = SurfaceTexture(textureId).apply {
+                        setDefaultBufferSize(videoWidth, videoHeight)
+                        setOnFrameAvailableListener({
+                            synchronized(frameLock) {
+                                frameAvailable = true
+                                decodedFrameCount++
+                                frameLock.notifyAll()
+                            }
+                        }, Handler(callbackThread.looper))
+                    }
+                    outputSurface = Surface(texture)
+                    decoder = MediaCodec.createDecoderByType(mime)
+                    decoder!!.configure(format, outputSurface, null, 0)
+                    decoder!!.start()
                 }
-                outputSurface = Surface(texture)
-                decoder = MediaCodec.createDecoderByType(mime)
-                decoder!!.configure(format, outputSurface, null, 0)
-                decoder!!.start()
             } catch (error: Exception) {
                 close()
                 throw error
             }
         }
 
+        private fun decodeStillImage(uri: Uri): Bitmap? {
+            fun decode(options: BitmapFactory.Options): Bitmap? = when (uri.scheme) {
+                "content" -> context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, options)
+                }
+                "file" -> BitmapFactory.decodeFile(uri.path ?: clip.path, options)
+                else -> BitmapFactory.decodeFile(clip.path, options)
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            decode(bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > outputWidth * 2 ||
+                bounds.outHeight / sampleSize > outputHeight * 2
+            ) {
+                sampleSize *= 2
+            }
+            return decode(BitmapFactory.Options().apply { inSampleSize = sampleSize })
+        }
+
         fun renderAt(targetTimeUs: Long): Boolean {
+            if (staticImage) {
+                currentTimeUs = targetTimeUs
+                return bitmapFrame != null || bitmapTextureUploaded
+            }
             val codec = decoder ?: error("Video decoder is closed.")
             val maxSourceTimeUs = (sourceDurationUs - 1_000L).coerceAtLeast(0L)
             val boundedTargetUs = targetTimeUs.coerceIn(0L, maxSourceTimeUs)
@@ -964,6 +1049,10 @@ internal class VideoExporter(
             return frame
         }
 
+        fun markBitmapTextureUploaded() {
+            bitmapTextureUploaded = true
+        }
+
         override fun close() {
             val codec = decoder
             if (pendingIndex >= 0 && codec != null) {
@@ -1182,17 +1271,35 @@ internal class VideoExporter(
                                 val chunkEndTime = (frame + count) / 44_100.0
                                 if (chunkEndTime <= c.start || chunkStartTime >= c.end) continue
                                 val firstLocal = floor(frame - c.start * 44_100).toLong().coerceAtLeast(0)
-                                if (firstLocal >= source.frames) continue
-                                val available = min(
-                                    (count + 1).toLong(),
-                                    source.frames - firstLocal,
-                                ).toInt()
-                                val samples = FloatArray(available * 2)
+                                if (source.frames <= 0L || firstLocal >= source.frames && !c.bool("loop")) continue
+                                val samples = FloatArray(count * 2)
                                 val file = files[source] ?: continue
-                                file.seek(firstLocal * 8)
-                                for (sample in 0 until available) {
-                                    samples[sample * 2] = file.readFloat()
-                                    samples[sample * 2 + 1] = file.readFloat()
+                                if (c.bool("loop")) {
+                                    var written = 0
+                                    while (written < count) {
+                                        val sourceFrame = (firstLocal + written) % source.frames
+                                        val chunkSize = min(
+                                            (count - written).toLong(),
+                                            source.frames - sourceFrame,
+                                        ).toInt()
+                                        file.seek(sourceFrame * 8)
+                                        repeat(chunkSize) { sample ->
+                                            val index = (written + sample) * 2
+                                            samples[index] = file.readFloat()
+                                            samples[index + 1] = file.readFloat()
+                                        }
+                                        written += chunkSize
+                                    }
+                                } else {
+                                    val available = min(
+                                        count.toLong(),
+                                        source.frames - firstLocal,
+                                    ).toInt()
+                                    file.seek(firstLocal * 8)
+                                    for (sample in 0 until available) {
+                                        samples[sample * 2] = file.readFloat()
+                                        samples[sample * 2 + 1] = file.readFloat()
+                                    }
                                 }
                                 segments[source] = firstLocal to samples
                             }
@@ -1213,13 +1320,17 @@ internal class VideoExporter(
                                     if (time < c.start || time >= c.end || c.bool("muted")) continue
                                     val segment = segments[source] ?: continue
                                     val localFrame = floor(timelineFrame - c.start * 44_100).toLong()
-                                    if (localFrame < 0 || localFrame >= source.frames) continue
+                                    if (localFrame < 0 || localFrame >= source.frames && !c.bool("loop")) continue
                                     val segmentIndex = (localFrame - segment.first).toInt()
                                     if (segmentIndex < 0 || segmentIndex * 2 + 1 >= segment.second.size) continue
                                     val l = segment.second[segmentIndex * 2].toDouble()
                                     val r = segment.second[segmentIndex * 2 + 1].toDouble()
                                     val volume = volumeAt(source, time - c.start)
-                                    val gain = if ((c.type == "bgm" || c.type == "sfx") && c.bool("duckingEnabled", true) && voiceActive) 0.25 else 1.0
+                                    val gain = if ((c.type == "bgm" || c.type == "sfx") && c.bool("duckingEnabled", true) && voiceActive) {
+                                        c.number("duckingLevel", 0.25).coerceIn(0.0, 1.0)
+                                    } else {
+                                        1.0
+                                    }
                                     left += l * volume * gain
                                     right += r * volume * gain
                                 }
@@ -1272,26 +1383,61 @@ internal class VideoExporter(
             VolumeKeyframe(time, value, map["easing"] as? String ?: "linear")
         }?.sortedBy { it.time } ?: emptyList()
 
+    private fun drawLetterboxBars(canvas: Canvas, width: Int, height: Int, ratio: Double) {
+        val targetRatio = ratio.coerceIn(0.5, 4.0)
+        val canvasRatio = width.toDouble() / height
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+        if (targetRatio > canvasRatio) {
+            val visibleHeight = width / targetRatio
+            val barHeight = ((height - visibleHeight) / 2.0).toFloat()
+            canvas.drawRect(0f, 0f, width.toFloat(), barHeight, paint)
+            canvas.drawRect(0f, height - barHeight, width.toFloat(), height.toFloat(), paint)
+        } else {
+            val visibleWidth = height * targetRatio
+            val barWidth = ((width - visibleWidth) / 2.0).toFloat()
+            canvas.drawRect(0f, 0f, barWidth, height.toFloat(), paint)
+            canvas.drawRect(width - barWidth, 0f, width.toFloat(), height.toFloat(), paint)
+        }
+    }
+
     private fun volumeAt(source: AudioPcm, elapsed: Double): Double {
         val clip = source.clip
         val base = clip.number("volume", 1.0)
         val points = source.volumeKeyframes
-        if (points.isEmpty()) return base.coerceAtLeast(0.0)
-        if (elapsed <= points.first().time) return (base * points.first().value).coerceAtLeast(0.0)
-        for (i in 0 until points.lastIndex) {
-            val a = points[i]; val b = points[i + 1]
-            if (elapsed in a.time..b.time) {
-                var t = if (b.time == a.time) 1.0 else (elapsed - a.time) / (b.time - a.time)
-                t = when {
-                    b.easing.contains("easeInOut", ignoreCase = true) -> if (t < 0.5) 4 * t * t * t else 1 - (-2 * t + 2).let { it * it * it } / 2
-                    b.easing.contains("easeIn", ignoreCase = true) -> t * t * t
-                    b.easing.contains("easeOut", ignoreCase = true) -> 1 - (1 - t) * (1 - t) * (1 - t)
-                    else -> t
+        var keyframeGain = 1.0
+        if (points.isNotEmpty()) {
+            keyframeGain = when {
+                elapsed <= points.first().time -> points.first().value
+                elapsed >= points.last().time -> points.last().value
+                else -> {
+                    var value = points.last().value
+                    for (i in 0 until points.lastIndex) {
+                        val a = points[i]
+                        val b = points[i + 1]
+                        if (elapsed in a.time..b.time) {
+                            var t = if (b.time == a.time) 1.0 else (elapsed - a.time) / (b.time - a.time)
+                            t = when {
+                                b.easing.contains("easeInOut", ignoreCase = true) -> if (t < 0.5) 4 * t * t * t else 1 - (-2 * t + 2).let { it * it * it } / 2
+                                b.easing.contains("easeIn", ignoreCase = true) -> t * t * t
+                                b.easing.contains("easeOut", ignoreCase = true) -> 1 - (1 - t) * (1 - t) * (1 - t)
+                                else -> t
+                            }
+                            value = a.value + (b.value - a.value) * t
+                            break
+                        }
+                    }
+                    value
                 }
-                return (base * (a.value + (b.value - a.value) * t)).coerceAtLeast(0.0)
             }
         }
-        return (base * points.last().value).coerceAtLeast(0.0)
+        val crossfade = clip.number("crossfadeSec", 0.0).coerceAtLeast(0.0)
+        val fadeIn = maxOf(clip.number("fadeIn", 0.0), crossfade)
+        val fadeOut = maxOf(clip.number("fadeOut", 0.0), crossfade)
+        val fadeInGain = if (fadeIn > 0.0) (elapsed / fadeIn).coerceIn(0.0, 1.0) else 1.0
+        val remaining = clip.duration - elapsed
+        val fadeOutGain = if (fadeOut > 0.0) (remaining / fadeOut).coerceIn(0.0, 1.0) else 1.0
+        return (base * keyframeGain.coerceAtLeast(0.0) * minOf(fadeInGain, fadeOutGain))
+            .coerceAtLeast(0.0)
     }
 
     private fun mergeTracks(video: File, audio: File?, output: File) {
@@ -1515,6 +1661,22 @@ internal class VideoExporter(
             dx += (animation.dx * width).toFloat()
             dy += (animation.dy * height).toFloat()
             rotation += animation.rotation.toFloat()
+            val kenBurns = clip.data["kenBurns"] as? Map<*, *>
+            if (kenBurns != null) {
+                val progress = ((time - clip.start) / clip.duration).coerceIn(0.0, 1.0)
+                fun value(key: String, fallback: Double): Double =
+                    (kenBurns[key] as? Number)?.toDouble() ?: fallback
+                val startScale = value("startScale", 1.0)
+                val endScale = value("endScale", 1.1)
+                scale = (scale * (startScale + (endScale - startScale) * progress))
+                    .coerceIn(0.05, 5.0)
+                val startX = value("startX", 0.5)
+                val endX = value("endX", 0.5)
+                val startY = value("startY", 0.5)
+                val endY = value("endY", 0.5)
+                dx += ((startX + (endX - startX) * progress - 0.5) * width * 0.4).toFloat()
+                dy += ((startY + (endY - startY) * progress - 0.5) * height * 0.4).toFloat()
+            }
             val quarterTurn = decoder.rotationDegrees == 90 || decoder.rotationDegrees == 270
             val sourceWidth = if (quarterTurn) decoder.videoHeight else decoder.videoWidth
             val sourceHeight = if (quarterTurn) decoder.videoWidth else decoder.videoHeight
@@ -1579,16 +1741,20 @@ internal class VideoExporter(
                 GLES20.glUniform1f(it, if (layout == "pip-circle") 1f else 0f)
             }
             if (decoder.usingBitmapFallback) {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, decoder.bitmapTextureId)
+                glCheckError("binding the fallback video texture")
                 val bitmap = decoder.takeBitmapFrame()
-                    ?: error("The fallback video decoder did not provide a bitmap frame.")
-                try {
-                    GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, decoder.bitmapTextureId)
-                    glCheckError("binding the fallback video texture")
-                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-                    glCheckError("uploading the fallback video frame")
-                } finally {
-                    bitmap.recycle()
+                if (bitmap != null) {
+                    try {
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                        decoder.markBitmapTextureUploaded()
+                        glCheckError("uploading the fallback video frame")
+                    } finally {
+                        bitmap.recycle()
+                    }
+                } else if (!decoder.bitmapTextureUploaded) {
+                    error("The fallback video decoder did not provide a bitmap frame.")
                 }
             } else {
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)

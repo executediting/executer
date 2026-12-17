@@ -13,6 +13,7 @@ dependencies:
   path_provider: ^2.1.3
   file_picker: ^8.0.5
   video_player: ^2.9.2
+  ffmpeg_kit_flutter_new: ^5.0.0
 
 dev_dependencies:
   flutter_test:

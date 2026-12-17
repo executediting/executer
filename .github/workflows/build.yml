@@ -112,6 +112,24 @@ jobs:
               if os.path.exists(p):
                   txt = open(p).read()
                   txt = re.sub(r"compileSdk\s*=?\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdk = 36" if p.endswith(".kts") else "compileSdk 36", txt)
+                  min_sdk_pattern = r"(?m)^(\s*)minSdk(?:Version)?\s*(?:=\s*|\s+)(?:flutter\.minSdkVersion|\d+)\s*$"
+                  if re.search(min_sdk_pattern, txt):
+                      txt = re.sub(
+                          min_sdk_pattern,
+                          lambda match: match.group(1) + (
+                              "minSdk = 24" if p.endswith(".kts") or "minSdk =" in match.group(0)
+                              else "minSdkVersion 24"
+                          ),
+                          txt,
+                      )
+                  else:
+                      default_config = re.search(r"(?m)^(\s*)defaultConfig\s*\{", txt)
+                      if not default_config:
+                          raise RuntimeError(f"Missing defaultConfig block in {p}")
+                      indent = default_config.group(1) + "    "
+                      txt = txt[:default_config.end()] + "\n" + indent + (
+                          "minSdk = 24" if p.endswith(".kts") else "minSdkVersion 24"
+                      ) + txt[default_config.end():]
                   open(p, "w").write(txt)
           if os.path.exists("android/build.gradle"):
               root_g = open("android/build.gradle").read()

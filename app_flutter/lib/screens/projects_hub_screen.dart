@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/project_model.dart';
 import '../services/engine_ffi.dart';
+import '../services/media_loader.dart';
 import '../services/native_media.dart';
 import '../services/project_store.dart';
 import 'editor_screen.dart';
@@ -405,7 +406,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                     ),
                     icon: const Icon(Icons.video_call_rounded),
                     label: const Text(
-                      'Create & Import Video',
+                      'Create & Import Media',
                       style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                     ),
                     onPressed: () => Navigator.pop(ctx, true),
@@ -430,23 +431,59 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       exportFps: 30,
     );
 
-    // Immediately let user pick their first video clip right after choosing ratio
-    final picked = await FilePicker.platform.pickFiles(type: FileType.video, allowMultiple: true);
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.any,
+      allowMultiple: true,
+    );
     if (picked != null && picked.files.isNotEmpty) {
       double cursor = 0.0;
-      for (final f in picked.files) {
-        if (f.path == null) continue;
-        final mediaDuration = await NativeMedia.getMediaDurationSec(f.path!);
-        final clipDuration = mediaDuration > 0.1 ? mediaDuration : 10.0;
-        proj.clips.add(TimelineClip(
-          id: 'clip_${DateTime.now().microsecondsSinceEpoch}_${proj.clips.length}',
-          trackType: 'aroll',
-          mediaUri: f.path!,
-          label: f.name,
-          start: cursor,
-          end: cursor + clipDuration,
-        ));
-        cursor += clipDuration;
+      var firstSource = true;
+      for (final file in picked.files) {
+        final path = file.path;
+        if (path == null ||
+            (!MediaLoader.isImagePath(path) && !MediaLoader.isVideoPath(path))) {
+          continue;
+        }
+        try {
+          final isImage = MediaLoader.isImagePath(path);
+          final media = await MediaLoader.load(
+            path,
+            projectId: proj.id,
+            isImage: isImage,
+            onLog: (message) => debugPrint('FFmpeg: $message'),
+          );
+          var index = 1;
+          final prefix = isImage ? 'img' : 'clip';
+          while (proj.clips.any(
+            (clip) => clip.id == '$prefix_${index.toString().padLeft(2, '0')}',
+          )) {
+            index++;
+          }
+          final duration = media.durationSec;
+          proj.clips.add(TimelineClip(
+            id: '$prefix_${index.toString().padLeft(2, '0')}',
+            trackType: isImage ? 'image' : 'aroll',
+            mediaUri: path,
+            label: file.name,
+            start: cursor,
+            end: cursor + duration,
+            paramsValues: media.splitParts.isEmpty
+                ? {}
+                : {'splitParts': media.splitParts},
+          ));
+          if (firstSource && media.aspectRatio != null) {
+            proj.aspectRatio = media.aspectRatio!;
+            firstSource = false;
+          }
+          cursor += duration;
+        } on Exception catch (error) {
+          debugPrint('Unable to import ${file.name}: $error');
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Could not load ${file.name}: $error')),
+            );
+          }
+        }
       }
     }
 
@@ -550,7 +587,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                       const Text('Create your first project', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
                       const SizedBox(height: 6),
                       const Text(
-                        'Pick aspect ratio first, then import clips.\nProjects stay saved until you delete them.',
+                        'Pick aspect ratio first, then import videos and images.\nProjects stay saved until you delete them.',
                         textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.white54, fontSize: 13),
                       ),

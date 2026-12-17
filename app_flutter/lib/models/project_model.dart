@@ -54,6 +54,55 @@ class KeyframePoint {
       );
 }
 
+class KenBurns {
+  double startScale;
+  double endScale;
+  double startX;
+  double endX;
+  double startY;
+  double endY;
+
+  KenBurns({
+    this.startScale = 1.0,
+    this.endScale = 1.1,
+    this.startX = 0.5,
+    this.endX = 0.5,
+    this.startY = 0.5,
+    this.endY = 0.5,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'startScale': startScale,
+        'endScale': endScale,
+        'startX': startX,
+        'endX': endX,
+        'startY': startY,
+        'endY': endY,
+      };
+
+  factory KenBurns.fromJson(Map<String, dynamic> json) => KenBurns(
+        startScale: (json['startScale'] as num?)?.toDouble() ?? 1.0,
+        endScale: (json['endScale'] as num?)?.toDouble() ?? 1.1,
+        startX: (json['startX'] as num?)?.toDouble() ?? 0.5,
+        endX: (json['endX'] as num?)?.toDouble() ?? 0.5,
+        startY: (json['startY'] as num?)?.toDouble() ?? 0.5,
+        endY: (json['endY'] as num?)?.toDouble() ?? 0.5,
+      );
+}
+
+String _fallbackTimelineId(Map<String, dynamic> json) {
+  final type = json['trackType'] as String? ?? 'clip';
+  final prefix = switch (type) {
+    'bgm' => 'bgm',
+    'sfx' => 'sfx',
+    'text' => 'txt',
+    'gfx' || 'graphics' => 'gfx',
+    'image' => 'img',
+    _ => 'clip',
+  };
+  return '${prefix}_${DateTime.now().microsecondsSinceEpoch}';
+}
+
 class TimelineClip {
   static const videoLayouts = <String>[
     'fullscreen',
@@ -117,6 +166,28 @@ class TimelineClip {
   String textAnimId;
   ClipOrigin origin;
   List<KeyframePoint> volumeKeyframes;
+  String slotId;
+  String brollPrompt;
+  String htmlCode;
+  String sfxJsCode;
+  String sfxQuery;
+  String lumaMatteHtml;
+  String xfadeName;
+  Map<String, dynamic> paramsSchema;
+  Map<String, dynamic> paramsValues;
+  String musicMood;
+  double fadeIn;
+  double fadeOut;
+  double duckingLevel;
+  double crossfadeSec;
+  bool loop;
+  List<KeyframePoint> speedCurve;
+  KenBurns? kenBurns;
+  double letterboxRatio;
+  double filmGrain;
+  double glowStrength;
+  List<double> beatMarkers;
+  String transitionId;
 
   TimelineClip({
     required this.id,
@@ -157,7 +228,34 @@ class TimelineClip {
     this.textAnimId = 'tanim_001',
     this.origin = ClipOrigin.manual,
     List<KeyframePoint>? volumeKeyframes,
-  }) : volumeKeyframes = volumeKeyframes ?? [];
+    this.slotId = '',
+    this.brollPrompt = '',
+    this.htmlCode = '',
+    this.sfxJsCode = '',
+    this.sfxQuery = '',
+    this.lumaMatteHtml = '',
+    this.xfadeName = '',
+    Map<String, dynamic>? paramsSchema,
+    Map<String, dynamic>? paramsValues,
+    this.musicMood = '',
+    this.fadeIn = 0.0,
+    this.fadeOut = 0.0,
+    this.duckingLevel = 0.25,
+    this.crossfadeSec = 0.0,
+    this.loop = false,
+    List<KeyframePoint>? speedCurve,
+    this.kenBurns,
+    this.letterboxRatio = 0.0,
+    this.filmGrain = 0.0,
+    this.glowStrength = 0.0,
+    List<double>? beatMarkers,
+    String? transitionId,
+  })  : volumeKeyframes = volumeKeyframes ?? [],
+        paramsSchema = paramsSchema ?? {},
+        paramsValues = paramsValues ?? {},
+        speedCurve = speedCurve ?? [],
+        beatMarkers = beatMarkers ?? [],
+        transitionId = transitionId ?? '${id}_transition';
 
   bool get isAdjustmentLayer => trackType == 'adj';
 
@@ -200,10 +298,34 @@ class TimelineClip {
         'textAnimId': textAnimId,
         'origin': origin.name,
         'volumeKeyframes': volumeKeyframes.map((k) => k.toJson()).toList(),
+        'slotId': slotId,
+        'brollPrompt': brollPrompt,
+        'htmlCode': htmlCode,
+        'sfxJsCode': sfxJsCode,
+        'sfxQuery': sfxQuery,
+        'lumaMatteHtml': lumaMatteHtml,
+        'xfadeName': xfadeName,
+        'paramsSchema': paramsSchema,
+        'paramsValues': paramsValues,
+        'musicMood': musicMood,
+        'fadeIn': fadeIn,
+        'fadeOut': fadeOut,
+        'duckingLevel': duckingLevel,
+        'crossfadeSec': crossfadeSec,
+        'loop': loop,
+        'speedCurve': speedCurve.map((k) => k.toJson()).toList(),
+        'kenBurns': kenBurns?.toJson(),
+        'letterboxRatio': letterboxRatio,
+        'filmGrain': filmGrain,
+        'glowStrength': glowStrength,
+        'beatMarkers': beatMarkers,
+        'transitionId': transitionId,
       };
 
-  factory TimelineClip.fromJson(Map<String, dynamic> j) => TimelineClip(
-        id: j['id'] as String,
+  factory TimelineClip.fromJson(Map<String, dynamic> j, {String? fallbackId}) => TimelineClip(
+        id: (j['id'] as String?)?.trim().isNotEmpty == true
+            ? j['id'] as String
+            : fallbackId ?? _fallbackTimelineId(j),
         trackType: j['trackType'] as String,
         mediaUri: (j['mediaUri'] as String?) ?? '',
         label: (j['label'] as String?) ?? 'Clip',
@@ -249,6 +371,37 @@ class TimelineClip {
         volumeKeyframes: ((j['volumeKeyframes'] as List?) ?? [])
             .map((e) => KeyframePoint.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
+        slotId: (j['slotId'] as String?) ?? '',
+        brollPrompt: (j['brollPrompt'] as String?) ?? '',
+        htmlCode: (j['htmlCode'] as String?) ?? '',
+        sfxJsCode: (j['sfxJsCode'] as String?) ?? '',
+        sfxQuery: (j['sfxQuery'] as String?) ?? '',
+        lumaMatteHtml: (j['lumaMatteHtml'] as String?) ?? '',
+        xfadeName: (j['xfadeName'] as String?) ?? '',
+        paramsSchema: Map<String, dynamic>.from((j['paramsSchema'] as Map?) ?? const {}),
+        paramsValues: Map<String, dynamic>.from((j['paramsValues'] as Map?) ?? const {}),
+        musicMood: (j['musicMood'] as String?) ?? '',
+        fadeIn: (j['fadeIn'] as num?)?.toDouble() ?? 0.0,
+        fadeOut: (j['fadeOut'] as num?)?.toDouble() ?? 0.0,
+        duckingLevel: ((j['duckingLevel'] as num?)?.toDouble() ?? 0.25)
+            .clamp(0.0, 1.0)
+            .toDouble(),
+        crossfadeSec: (j['crossfadeSec'] as num?)?.toDouble() ?? 0.0,
+        loop: (j['loop'] as bool?) ?? false,
+        speedCurve: ((j['speedCurve'] as List?) ?? [])
+            .map((e) => KeyframePoint.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        kenBurns: j['kenBurns'] is Map
+            ? KenBurns.fromJson(Map<String, dynamic>.from(j['kenBurns'] as Map))
+            : null,
+        letterboxRatio: (j['letterboxRatio'] as num?)?.toDouble() ?? 0.0,
+        filmGrain: (j['filmGrain'] as num?)?.toDouble() ?? 0.0,
+        glowStrength: (j['glowStrength'] as num?)?.toDouble() ?? 0.0,
+        beatMarkers: ((j['beatMarkers'] as List?) ?? [])
+            .whereType<num>()
+            .map((value) => value.toDouble())
+            .toList(),
+        transitionId: (j['transitionId'] as String?) ?? '${j['id'] ?? fallbackId ?? 'clip'}_transition',
       );
 }
 
@@ -265,6 +418,8 @@ class VideoProject {
   int exportBitrateMbps;
   ExportCodec exportCodec;
   List<TimelineClip> clips;
+  String aiVideoType;
+  String aiCustomNote;
 
   VideoProject({
     required this.id,
@@ -277,6 +432,8 @@ class VideoProject {
     this.exportBitrateMbps = 15,
     this.exportCodec = ExportCodec.h264,
     List<TimelineClip>? clips,
+    this.aiVideoType = 'Explainer / Educational',
+    this.aiCustomNote = '',
   }) : clips = clips ?? [];
 
   double get durationSec => clips.isEmpty ? 0.0 : clips.map((c) => c.end).reduce((a, b) => a > b ? a : b);
@@ -305,6 +462,8 @@ class VideoProject {
         'exportBitrateMbps': exportBitrateMbps,
         'exportCodec': exportCodec.name,
         'clips': clips.map((c) => c.toJson()).toList(),
+        'aiVideoType': aiVideoType,
+        'aiCustomNote': aiCustomNote,
       };
 
   factory VideoProject.fromJson(Map<String, dynamic> j) => VideoProject(
@@ -319,8 +478,23 @@ class VideoProject {
         exportFps: (j['exportFps'] as num?)?.toInt() ?? 30,
         exportBitrateMbps: (j['exportBitrateMbps'] as num?)?.toInt() ?? 15,
         exportCodec: ExportCodec.values.firstWhere((e) => e.name == j['exportCodec'], orElse: () => ExportCodec.h264),
-        clips: ((j['clips'] as List?) ?? [])
-            .map((e) => TimelineClip.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList(),
+        clips: ((j['clips'] as List?) ?? []).asMap().entries.map((entry) {
+          final clipJson = Map<String, dynamic>.from(entry.value as Map);
+          final type = clipJson['trackType'] as String? ?? 'clip';
+          final prefix = switch (type) {
+            'bgm' => 'bgm',
+            'sfx' => 'sfx',
+            'text' => 'txt',
+            'gfx' || 'graphics' => 'gfx',
+            'image' => 'img',
+            _ => 'clip',
+          };
+          return TimelineClip.fromJson(
+            clipJson,
+            fallbackId: '${prefix}_${(entry.key + 1).toString().padLeft(2, '0')}',
+          );
+        }).toList(),
+        aiVideoType: (j['aiVideoType'] as String?) ?? 'Explainer / Educational',
+        aiCustomNote: (j['aiCustomNote'] as String?) ?? '',
       );
 }

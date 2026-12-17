@@ -15,6 +15,7 @@ import '../data/transitions_catalog.dart';
 import '../models/project_model.dart';
 import '../models/workspace_layout.dart';
 import '../services/engine_ffi.dart';
+import '../services/media_loader.dart';
 import '../services/native_media.dart';
 import '../services/project_store.dart';
 import '../widgets/preview_cards.dart';
@@ -81,10 +82,11 @@ class _EditorScreenState extends State<EditorScreen> {
   String _textAnimPhase = 'In';
 
   // Old-app 2-step Gemini AI Studio state
-  String _aiVideoType = 'Talking Head / Reel';
+  String _aiVideoType = 'Explainer / Educational';
   bool _aiBrollSplit = true;
   final TextEditingController _aiScriptCtrl = TextEditingController();
   final TextEditingController _aiJsonCtrl = TextEditingController();
+  final TextEditingController _aiCustomNoteCtrl = TextEditingController();
 
   final List<PluginItem> _plugins = [
     const PluginItem(id: 'lut_1', name: 'Teal & Orange Cinema', kind: PluginKind.cubeLut, path: 'builtin://teal_orange.cube'),
@@ -103,6 +105,19 @@ class _EditorScreenState extends State<EditorScreen> {
   void initState() {
     super.initState();
     _proj = widget.project;
+    const presets = [
+      'Explainer / Educational',
+      'Real Estate / Office Tour',
+      'Product Showcase',
+      'Cinematic Montage',
+      'Image Slideshow / Photo-to-Video',
+      'Custom',
+    ];
+    _aiVideoType = presets.contains(_proj.aiVideoType)
+        ? _proj.aiVideoType
+        : 'Explainer / Educational';
+    _proj.aiVideoType = _aiVideoType;
+    _aiCustomNoteCtrl.text = _proj.aiCustomNote;
     _layouts = WorkspaceLayout.builtInPresets();
     _activeLayout = _layouts.first;
     _loadSavedLayouts();
@@ -130,6 +145,7 @@ class _EditorScreenState extends State<EditorScreen> {
     _tlScroll.dispose();
     _aiScriptCtrl.dispose();
     _aiJsonCtrl.dispose();
+    _aiCustomNoteCtrl.dispose();
     NativeMedia.stopAudio();
     super.dispose();
   }
@@ -168,6 +184,7 @@ class _EditorScreenState extends State<EditorScreen> {
     final thumbDir = '${tmp.path}/executer_thumbs';
     for (final c in _proj.clips) {
       if ((c.trackType == 'aroll' || c.trackType == 'broll') &&
+          !MediaLoader.isImagePath(c.mediaUri) &&
           c.mediaUri.isNotEmpty &&
           !c.mediaUri.startsWith('ai://') &&
           !_thumbCache.containsKey(c.mediaUri)) {
@@ -299,6 +316,7 @@ class _EditorScreenState extends State<EditorScreen> {
             _playhead >= clip.start &&
             _playhead < clip.end &&
             clip.mediaUri.isNotEmpty &&
+            !MediaLoader.isImagePath(clip.mediaUri) &&
             File(clip.mediaUri).existsSync())
         .toList();
     final activeIds = active.map((clip) => clip.id).toSet();
@@ -492,6 +510,15 @@ class _EditorScreenState extends State<EditorScreen> {
     var dx = 0.0;
     var dy = 0.0;
     var rotation = clip.rotation;
+    if (clip.kenBurns != null) {
+      final progress = (elapsed / math.max(0.01, clip.end - clip.start))
+          .clamp(0.0, 1.0)
+          .toDouble();
+      final movement = clip.kenBurns!;
+      scale *= movement.startScale + (movement.endScale - movement.startScale) * progress;
+      dx += (movement.startX + (movement.endX - movement.startX) * progress - 0.5) * 0.4;
+      dy += (movement.startY + (movement.endY - movement.startY) * progress - 0.5) * 0.4;
+    }
 
     void apply(String key, double progress) {
       if (key.isEmpty) return;
@@ -685,6 +712,13 @@ class _EditorScreenState extends State<EditorScreen> {
     Widget frame;
     if (controller != null && controller.value.isInitialized) {
       frame = _coverVideoFrame(controller);
+    } else if (MediaLoader.isImagePath(clip.mediaUri) &&
+        File(clip.mediaUri).existsSync()) {
+      frame = Image.file(
+        File(clip.mediaUri),
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0xFF20232D)),
+      );
     } else if (thumbnail != null) {
       frame = Image.file(
         File(thumbnail),
@@ -782,7 +816,7 @@ class _EditorScreenState extends State<EditorScreen> {
       final dur =
           math.max(5.0, _proj.durationSec > 0 ? _proj.durationSec : 10.0).toDouble();
       final adj = TimelineClip(
-        id: 'adj_${DateTime.now().microsecondsSinceEpoch}',
+        id: _nextTimelineId('adj'),
         trackType: 'adj',
         mediaUri: 'adj://layer',
         label: 'Adjustment Layer',
@@ -800,7 +834,7 @@ class _EditorScreenState extends State<EditorScreen> {
       return _proj.clips.first;
     }
     final fallback = TimelineClip(
-      id: 'adj_${DateTime.now().microsecondsSinceEpoch}',
+      id: _nextTimelineId('adj'),
       trackType: 'adj',
       mediaUri: 'adj://layer',
       label: 'Adjustment Layer',
@@ -812,36 +846,104 @@ class _EditorScreenState extends State<EditorScreen> {
     return fallback;
   }
 
+  String _nextTimelineId(String prefix) {
+    var index = 1;
+    while (_proj.clips.any(
+      (clip) => clip.id == '$prefix_${index.toString().padLeft(2, '0')}',
+    )) {
+      index++;
+    }
+    return '$prefix_${index.toString().padLeft(2, '0')}';
+  }
+
+  String _timelineIdPrefix(String trackType) => switch (trackType) {
+        'bgm' => 'bgm',
+        'sfx' => 'sfx',
+        'text' => 'txt',
+        'image' => 'img',
+        'gfx' || 'graphics' => 'gfx',
+        'adj' => 'adj',
+        _ => 'clip',
+      };
+
   Future<void> _importMedia(String trackType) async {
-    final res = await FilePicker.platform.pickFiles(
-      type: trackType == 'bgm' || trackType == 'sfx' ? FileType.audio : FileType.video,
+    final isAudio = trackType == 'bgm' || trackType == 'sfx';
+    final result = await FilePicker.platform.pickFiles(
+      type: isAudio ? FileType.audio : FileType.any,
       allowMultiple: true,
     );
-    if (res == null || res.files.isEmpty) return;
-    _pushUndo();
-    double cursor = _proj.clips.where((c) => c.trackType == trackType).fold(0.0, (m, c) => c.end > m ? c.end : m);
-    for (final f in res.files) {
-      if (f.path == null) continue;
-      final mediaDuration = await NativeMedia.getMediaDurationSec(f.path!);
-      final clipDuration = mediaDuration > 0.1 ? mediaDuration : 10.0;
-      final c = TimelineClip(
-        id: 'clip_${DateTime.now().microsecondsSinceEpoch}_${_proj.clips.length}',
-        trackType: trackType,
-        mediaUri: f.path!,
-        label: f.name,
-        start: cursor,
-        end: cursor + clipDuration,
-        layout: trackType == 'broll' ? 'pip' : 'fullscreen',
+    if (result == null || result.files.isEmpty) return;
+    final files = result.files.where((file) {
+      final path = file.path;
+      if (path == null) return false;
+      return isAudio
+          ? true
+          : MediaLoader.isImagePath(path) || MediaLoader.isVideoPath(path);
+    }).toList();
+    if (files.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Choose supported video, image, or audio files.')),
       );
-      _proj.clips.add(c);
-      _selectedClipId = c.id;
-      cursor += clipDuration;
+      return;
+    }
+
+    _pushUndo();
+    final cursor = isAudio && trackType == 'bgm'
+        ? _playhead
+        : _proj.clips
+            .where((clip) =>
+                clip.trackType == trackType ||
+                trackType == 'aroll' && clip.trackType == 'image')
+            .fold(0.0, (end, clip) => math.max(end, clip.end).toDouble());
+    var nextCursor = cursor;
+    String? importError;
+    for (final file in files) {
+      final path = file.path!;
+      final isImage = MediaLoader.isImagePath(path);
+      try {
+        final media = await MediaLoader.load(
+          path,
+          projectId: _proj.id,
+          isImage: isImage,
+          onLog: (message) => debugPrint('FFmpeg: $message'),
+        );
+        final itemType = isImage && trackType != 'broll' ? 'image' : trackType;
+        final duration = media.durationSec;
+        final start = isAudio && trackType == 'bgm' ? _playhead : nextCursor;
+        final clip = TimelineClip(
+          id: _nextTimelineId(_timelineIdPrefix(itemType)),
+          trackType: itemType,
+          mediaUri: path,
+          label: file.name,
+          start: start,
+          end: start + duration,
+          layout: trackType == 'broll' ? 'pip' : 'fullscreen',
+          paramsValues: media.splitParts.isEmpty
+              ? {}
+              : {'splitParts': media.splitParts},
+        );
+        _proj.clips.add(clip);
+        _selectedClipId = clip.id;
+        if (media.aspectRatio != null &&
+            (_proj.clips.length == 1 || _proj.aspectRatio.isEmpty)) {
+          _proj.aspectRatio = media.aspectRatio!;
+        }
+        if (!(isAudio && trackType == 'bgm')) nextCursor = clip.end;
+      } on Exception catch (error) {
+        importError = '$error';
+        debugPrint('Unable to import ${file.name}: $error');
+      }
     }
     setState(() {});
     await _saveProject();
     _syncVideoPlayerToPlayhead();
     _extractAllThumbnails();
     _extractAllWaveforms();
+    if (importError != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Some media could not be imported: $importError')),
+      );
+    }
   }
 
   void _splitAtPlayhead() {
@@ -851,32 +953,16 @@ class _EditorScreenState extends State<EditorScreen> {
     _pushUndo();
     final origEnd = target.end;
     target.end = _playhead;
-    final second = TimelineClip(
-      id: 'clip_${DateTime.now().microsecondsSinceEpoch}',
-      trackType: target.trackType,
-      mediaUri: target.mediaUri,
-      label: '${target.label} (2)',
-      start: _playhead,
-      end: origEnd,
-      inPoint: target.inPoint + (_playhead - target.start) * target.speed,
-      volume: target.volume,
-      speed: target.speed,
-      layout: target.layout,
-      lutPath: target.lutPath,
-      brightness: target.brightness,
-      contrast: target.contrast,
-      saturation: target.saturation,
-      warmth: target.warmth,
-      vignette: target.vignette,
-      textContent: target.textContent,
-      textX: target.textX,
-      textY: target.textY,
-      fontSizeRatio: target.fontSizeRatio,
-      fontId: target.fontId,
-      textStyleId: target.textStyleId,
-      textAnimId: target.textAnimId,
-      origin: target.origin,
-    );
+    final secondId = _nextTimelineId(_timelineIdPrefix(target.trackType));
+    final second = TimelineClip.fromJson({
+      ...target.toJson(),
+      'id': secondId,
+      'transitionId': '${secondId}_transition',
+      'label': '${target.label} (2)',
+      'start': _playhead,
+      'end': origEnd,
+      'inPoint': target.inPoint + (_playhead - target.start) * target.speed,
+    });
     _proj.clips.add(second);
     _selectedClipId = second.id;
     setState(() {});
@@ -887,13 +973,14 @@ class _EditorScreenState extends State<EditorScreen> {
     _pushUndo();
     final track = item.isSfx ? 'sfx' : 'bgm';
     final clip = TimelineClip(
-      id: 'aud_${DateTime.now().microsecondsSinceEpoch}',
+      id: _nextTimelineId(track),
       trackType: track,
       mediaUri: 'library://${item.id}',
       label: item.title,
       start: _playhead,
       end: _playhead + item.durationSec.toDouble(),
       volume: item.isSfx ? 0.9 : 0.45,
+      musicMood: item.isSfx ? '' : item.category,
     );
     setState(() {
       _proj.clips.add(clip);
@@ -905,7 +992,7 @@ class _EditorScreenState extends State<EditorScreen> {
   void _addTextClip({String text = 'New Title'}) {
     _pushUndo();
     final clip = TimelineClip(
-      id: 'txt_${DateTime.now().microsecondsSinceEpoch}',
+      id: _nextTimelineId('txt'),
       trackType: 'text',
       mediaUri: 'text://inline',
       label: text,
@@ -918,6 +1005,49 @@ class _EditorScreenState extends State<EditorScreen> {
       _selectedClipId = clip.id;
     });
     _saveProject();
+  }
+
+  Future<void> _addBgmMoodSlot() async {
+    final moodController = TextEditingController();
+    final mood = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF171A24),
+        title: const Text('Add AI Music Mood Slot'),
+        content: TextField(
+          controller: moodController,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'e.g. calm piano, uplifting ambient'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, moodController.text.trim()),
+            child: const Text('Add Slot'),
+          ),
+        ],
+      ),
+    );
+    moodController.dispose();
+    if (mood == null || mood.isEmpty) return;
+    _pushUndo();
+    final clip = TimelineClip(
+      id: _nextTimelineId('bgm'),
+      trackType: 'bgm',
+      mediaUri: 'bgm_query://$mood',
+      label: 'Music: $mood',
+      start: _playhead,
+      end: math.max(_playhead + 10.0, _proj.durationSec).toDouble(),
+      volume: 0.45,
+      musicMood: mood,
+      duckingEnabled: true,
+      duckingLevel: 0.25,
+    );
+    setState(() {
+      _proj.clips.add(clip);
+      _selectedClipId = clip.id;
+    });
+    await _saveProject();
   }
 
   Future<void> _toggleAudioPreview(AudioLibraryItem item) async {
@@ -936,16 +1066,65 @@ class _EditorScreenState extends State<EditorScreen> {
 
   // ==================== OLD APP 2-STEP GEMINI AI WORKFLOW ====================
   void _copyGeminiMasterPrompt() {
-    final dur = math.max(10.0, _proj.durationSec).toStringAsFixed(1);
+    _proj.aiVideoType = _aiVideoType;
+    _proj.aiCustomNote = _aiCustomNoteCtrl.text;
+    _saveProject();
+    final dur = _proj.durationSec.toStringAsFixed(1);
     final script = _aiScriptCtrl.text.trim();
-    final prompt = '''You are an expert video editor for Executer Pro (${_proj.aspectRatio}, ${dur}s, $_aiVideoType).
-${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
-{
-  "cuts": [{"start": 0.0, "end": 4.5, "keep": true}],
-  "brolls": [{"start": 2.0, "end": 5.0, "layout": "${_aiBrollSplit ? 'split-left' : 'pip'}", "transition": "zoom_in", "prompt": "visual description"}],
-  "captions": [{"start": 0.5, "end": 2.5, "text": "Opening hook"}],
-  "bgmDucking": true
-}''';
+    final flags = switch (_aiVideoType) {
+      'Real Estate / Office Tour' || 'Product Showcase' =>
+        'allow_broll: false, allow_heavy_graphics: false',
+      'Cinematic Montage' =>
+        'allow_broll: true, allow_heavy_graphics: true',
+      _ => 'allow_broll: true, allow_heavy_graphics: true',
+    };
+    final instructions = switch (_aiVideoType) {
+      'Real Estate / Office Tour' || 'Product Showcase' =>
+        'Focus on smooth speed ramps, elegant transitions, subtle callouts, and a clean multi-BGM arc. Do not add B-roll or heavy graphics.',
+      'Cinematic Montage' =>
+        'Use beat-synced cuts, speed ramps, Ken Burns movement, dramatic LUT/letterbox/grain, and a multi-BGM build with crossfades and risers/hits.',
+      'Explainer / Educational' =>
+        'Use B-roll slots and dynamic callout graphics. Auto-duck BGM under dialogue/A-roll.',
+      'Image Slideshow / Photo-to-Video' =>
+        'Use the supplied images, Ken Burns zoom/pan, and restrained transitions. Do not invent missing source footage.',
+      _ => 'Follow the supplied custom direction while keeping edits coherent and source timestamps accurate.',
+    };
+    final sourceLines = <String>[];
+    for (final clip in _proj.clips.where(
+      (item) => item.trackType == 'aroll' || item.trackType == 'image',
+    )) {
+      final chunks = clip.paramsValues['splitParts'];
+      if (chunks is List && chunks.isNotEmpty) {
+        for (final part in chunks.whereType<Map>()) {
+          final start = clip.start + ((part['globalStartSec'] as num?)?.toDouble() ?? 0.0);
+          final end = clip.start + ((part['globalEndSec'] as num?)?.toDouble() ?? start);
+          sourceLines.add(
+            '${clip.label} Part ${part['index'] ?? ''} = ${_fmtTime(start)}–${_fmtTime(end)} '
+            '(source ${_fmtTime((part['globalStartSec'] as num?)?.toDouble() ?? 0.0)}–'
+            '${_fmtTime((part['globalEndSec'] as num?)?.toDouble() ?? 0.0)}): ${part['path'] ?? ''}',
+          );
+        }
+      } else {
+        sourceLines.add(
+          '${clip.label}: global ${_fmtTime(clip.start)}–${_fmtTime(clip.end)} '
+          '(${clip.trackType == 'image' ? 'image' : 'video'} source)',
+        );
+      }
+    }
+    final customNote = _aiCustomNoteCtrl.text.trim();
+    final prompt = '''You are the timeline editor for Executer Pro.
+Project: ${_proj.aspectRatio}, actual total duration ${dur}s, video type: $_aiVideoType.
+Strict module flags: {$flags}.
+$instructions
+${customNote.isEmpty ? '' : 'Custom note: $customNote\n'}
+${script.isEmpty ? '' : 'User script: $script\n'}
+Media sources and project-global timestamp offsets:
+${sourceLines.isEmpty ? '(No media sources are loaded yet.)' : sourceLines.join('\n')}
+For split videos, wait until ALL listed parts have been uploaded before returning any JSON. Interpret every timestamp on the full project timeline; use the global offsets above, never restart timestamps at a chunk boundary.
+Return a JSON object with cuts, brolls, captions, bgmTracks, sfx, graphics and beatMarkers. Every timeline object must have a unique stable id and start/end timestamps. For BGM include musicMood, fadeIn, fadeOut, duckingEnabled, duckingLevel (0.0–1.0), crossfadeSec, loop, and volumeKeyframes. For cinematic edits include beatMarkers (seconds), speedCurve keyframes and kenBurns startScale/endScale/startX/endX/startY/endY as appropriate.
+Split large responses into approximately 200-line chunks using // PART X/N as the first line and // END after each chunk (also use // PART 1/1 for short responses). Keep JSON content intact across chunks; do not emit commentary.
+Example shape:
+{"cuts":[{"start":0.0,"end":4.5,"keep":true}],"brolls":[{"id":"clip_01","slotId":"slot_01","start":2.0,"end":5.0,"layout":"${_aiBrollSplit ? 'split-left' : 'pip'}","transition":"zoom_in","prompt":"visual description"}],"captions":[{"id":"txt_01","start":0.5,"end":2.5,"text":"Opening hook"}],"bgmTracks":[{"id":"bgm_01","start":0.0,"end":$dur,"musicMood":"warm piano","fadeIn":2.0,"fadeOut":3.0,"duckingEnabled":true,"duckingLevel":0.25,"crossfadeSec":1.5,"loop":true,"volumeKeyframes":[]}],"sfx":[],"graphics":[],"beatMarkers":[]}''';
     Clipboard.setData(ClipboardData(text: prompt));
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Gemini Master Prompt copied! Paste it in Gemini app with your video.')),
@@ -970,6 +1149,101 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('B-Roll list / JSON copied!')));
   }
 
+  String _cleanAiJson(String raw) => raw
+      .replaceAll(RegExp(r'```(?:json)?', caseSensitive: false), '')
+      .replaceAll(RegExp(r'(?m)^\s*//\s*PART\s+\d+\s*/\s*\d+\s*$'), '')
+      .replaceAll(RegExp(r'(?m)^\s*//\s*END\s*$'), '')
+      .trim();
+
+  List<KeyframePoint> _readAiKeyframes(Object? value) {
+    if (value is! List) return [];
+    return value.whereType<Map>().map((item) {
+      final point = Map<String, dynamic>.from(item);
+      return KeyframePoint(
+        time: (point['time'] as num?)?.toDouble() ?? 0.0,
+        value: (point['value'] as num?)?.toDouble() ?? 1.0,
+        easing: point['easing'] as String? ?? 'linear',
+      );
+    }).toList();
+  }
+
+  TimelineClip _clipFromAi(
+    Map<String, dynamic> item, {
+    required String trackType,
+    required String idPrefix,
+    required int index,
+  }) {
+    final requestedId = item['id'] as String?;
+    final id = requestedId != null &&
+            requestedId.isNotEmpty &&
+            !_proj.clips.any((clip) => clip.id == requestedId)
+        ? requestedId
+        : _nextTimelineId(idPrefix);
+    final start = (item['start'] as num?)?.toDouble() ?? index * 2.0;
+    final end = (item['end'] as num?)?.toDouble() ?? start + 2.0;
+    if (!start.isFinite || !end.isFinite || start < 0.0 || end <= start) {
+      throw FormatException('Timeline item "$id" has an invalid time range.');
+    }
+    final slotId = (item['slotId'] as String?) ??
+        (item['slot_id'] as String?) ??
+        (trackType == 'broll' ? 'slot_${(index + 1).toString().padLeft(2, '0')}' : '');
+    final kenBurns = item['kenBurns'];
+    return TimelineClip(
+      id: id,
+      trackType: trackType,
+      mediaUri: trackType == 'broll'
+          ? 'ai://$slotId'
+          : trackType == 'bgm' && (item['mediaUri'] as String? ?? '').isEmpty
+              ? 'bgm_query://${item['musicMood'] ?? item['bgm_query'] ?? ''}'
+              : (item['mediaUri'] as String?) ?? '',
+      label: (item['label'] as String?) ??
+          (item['text'] as String?) ??
+          (item['musicMood'] as String?) ??
+          (item['prompt'] as String?) ??
+          '${trackType.toUpperCase()} ${index + 1}',
+      start: start,
+      end: end,
+      volume: (item['volume'] as num?)?.toDouble() ?? (trackType == 'bgm' ? 0.45 : 1.0),
+      speed: (item['speed'] as num?)?.toDouble() ?? 1.0,
+      duckingEnabled: (item['duckingEnabled'] as bool?) ?? (trackType == 'bgm'),
+      layout: TimelineClip.normalizeLayout(item['layout']),
+      transition: (item['transition'] as String?) ?? 'cut',
+      transitionId: (item['transitionId'] as String?) ?? '${id}_transition',
+      textContent: (item['text'] as String?) ?? (item['textContent'] as String?) ?? '',
+      origin: ClipOrigin.ai,
+      slotId: slotId,
+      brollPrompt: (item['brollPrompt'] as String?) ?? (item['prompt'] as String?) ?? '',
+      htmlCode: (item['htmlCode'] as String?) ?? '',
+      sfxJsCode: (item['sfxJsCode'] as String?) ?? '',
+      sfxQuery: (item['sfxQuery'] as String?) ?? (item['query'] as String?) ?? '',
+      lumaMatteHtml: (item['lumaMatteHtml'] as String?) ?? '',
+      xfadeName: (item['xfadeName'] as String?) ?? '',
+      paramsSchema: Map<String, dynamic>.from((item['paramsSchema'] as Map?) ?? const {}),
+      paramsValues: Map<String, dynamic>.from((item['paramsValues'] as Map?) ?? const {}),
+      musicMood: (item['musicMood'] as String?) ?? (item['bgm_query'] as String?) ?? '',
+      fadeIn: (item['fadeIn'] as num?)?.toDouble() ?? 0.0,
+      fadeOut: (item['fadeOut'] as num?)?.toDouble() ?? 0.0,
+      duckingLevel: ((item['duckingLevel'] as num?)?.toDouble() ?? 0.25)
+          .clamp(0.0, 1.0)
+          .toDouble(),
+      crossfadeSec: (item['crossfadeSec'] as num?)?.toDouble() ?? 0.0,
+      loop: (item['loop'] as bool?) ?? false,
+      volumeKeyframes: _readAiKeyframes(item['volumeKeyframes']),
+      speedCurve: _readAiKeyframes(item['speedCurve']),
+      kenBurns: kenBurns is Map
+          ? KenBurns.fromJson(Map<String, dynamic>.from(kenBurns))
+          : null,
+      letterboxRatio: (item['letterboxRatio'] as num?)?.toDouble() ?? 0.0,
+      filmGrain: (item['filmGrain'] as num?)?.toDouble() ?? 0.0,
+      glowStrength: (item['glowStrength'] as num?)?.toDouble() ?? 0.0,
+      beatMarkers: (item['beatMarkers'] as List?)
+              ?.whereType<num>()
+              .map((value) => value.toDouble())
+              .toList() ??
+          const [],
+    );
+  }
+
   void _applyGeminiBlueprint() {
     final raw = _aiJsonCtrl.text.trim();
     if (raw.isEmpty) {
@@ -977,47 +1251,312 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
       return;
     }
     try {
-      final clean = raw.replaceAll('```json', '').replaceAll('```', '').trim();
-      final decoded = jsonDecode(clean) as Map<String, dynamic>;
+      final decodedValue = jsonDecode(_cleanAiJson(raw));
+      if (decodedValue is! Map<String, dynamic>) {
+        throw const FormatException('The AI recipe must be a JSON object.');
+      }
+      final decoded = decodedValue;
       _pushUndo();
       final brolls = (decoded['brolls'] as List?) ?? [];
       for (int i = 0; i < brolls.length; i++) {
         final b = Map<String, dynamic>.from(brolls[i] as Map);
-        _proj.clips.add(TimelineClip(
-          id: 'ai_br_${DateTime.now().microsecondsSinceEpoch}_$i',
-          trackType: 'broll',
-          mediaUri: 'ai://broll_${i + 1}',
-          label: (b['prompt'] as String?) ?? 'AI B-Roll ${i + 1}',
-          start: (b['start'] as num?)?.toDouble() ?? (i * 3.0),
-          end: (b['end'] as num?)?.toDouble() ?? (i * 3.0 + 3.0),
-          layout: TimelineClip.normalizeLayout(b['layout']),
-          transition: (b['transition'] as String?) ?? 'zoom_in',
-          origin: ClipOrigin.ai,
-        ));
+        _proj.clips.add(_clipFromAi(b, trackType: 'broll', idPrefix: 'clip', index: i));
       }
       final caps = (decoded['captions'] as List?) ?? [];
       for (int i = 0; i < caps.length; i++) {
         final cap = Map<String, dynamic>.from(caps[i] as Map);
-        final txt = (cap['text'] as String?) ?? 'Caption';
-        _proj.clips.add(TimelineClip(
-          id: 'ai_cap_${DateTime.now().microsecondsSinceEpoch}_$i',
-          trackType: 'text',
-          mediaUri: 'text://ai',
-          label: txt,
-          textContent: txt,
-          start: (cap['start'] as num?)?.toDouble() ?? (i * 2.0),
-          end: (cap['end'] as num?)?.toDouble() ?? (i * 2.0 + 2.0),
-          origin: ClipOrigin.ai,
+        _proj.clips.add(_clipFromAi(cap, trackType: 'text', idPrefix: 'txt', index: i));
+      }
+      final bgmTracks = (decoded['bgmTracks'] as List?) ??
+          (decoded['musicTracks'] as List?) ??
+          [];
+      for (int i = 0; i < bgmTracks.length; i++) {
+        _proj.clips.add(_clipFromAi(
+          Map<String, dynamic>.from(bgmTracks[i] as Map),
+          trackType: 'bgm',
+          idPrefix: 'bgm',
+          index: i,
         ));
+      }
+      final sfxItems = (decoded['sfx'] as List?) ?? [];
+      final graphicItems = (decoded['graphics'] as List?) ?? [];
+      for (final entry in [
+        ('sfx', sfxItems),
+        ('gfx', graphicItems),
+      ]) {
+        final items = entry.$2;
+        for (int i = 0; i < items.length; i++) {
+          _proj.clips.add(_clipFromAi(
+            Map<String, dynamic>.from(items[i] as Map),
+            trackType: entry.$1,
+            idPrefix: entry.$1,
+            index: i,
+          ));
+        }
       }
       setState(() {});
       _saveProject();
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Applied ${brolls.length} B-Rolls & ${caps.length} Captions to Unified Timeline!')),
+        SnackBar(
+          content: Text(
+            'Applied ${brolls.length} B-Rolls, ${caps.length} captions, '
+            '${bgmTracks.length} BGM tracks, and ${sfxItems.length + graphicItems.length} effects.',
+          ),
+        ),
       );
     } catch (e) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Invalid JSON format: $e')),
+      );
+    }
+  }
+
+  Future<void> _queueAiJsonParts() async {
+    final controller = TextEditingController(
+      text: (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '',
+    );
+    final stitched = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        final parts = <int, String>{};
+        int? partCount;
+        String? error;
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            void queuePart(String raw) {
+              final match = RegExp(
+                r'(?m)^\s*//\s*PART\s+(\d+)\s*/\s*(\d+)\s*$',
+                caseSensitive: false,
+              ).firstMatch(raw);
+              if (match == null) {
+                try {
+                  final value = jsonDecode(_cleanAiJson(raw));
+                  if (value is! Map<String, dynamic>) {
+                    throw const FormatException('Recipe must be a JSON object.');
+                  }
+                  Navigator.pop(dialogContext, raw);
+                } on FormatException catch (exception) {
+                  setDialogState(() => error = exception.message);
+                }
+                return;
+              }
+              final number = int.parse(match.group(1)!);
+              final total = int.parse(match.group(2)!);
+              if (number < 1 || total < 1 || number > total) {
+                setDialogState(() => error = 'Part numbers must be between 1 and the total count.');
+                return;
+              }
+              if (partCount != null && partCount != total) {
+                setDialogState(() => error = 'This part count does not match the queued parts.');
+                return;
+              }
+              final lines = raw.split('\n');
+              final startIndex = lines.indexWhere((line) => line.trim() == match.group(0)!.trim());
+              final content = lines.skip(startIndex + 1).takeWhile(
+                    (line) => !RegExp(r'^\s*//\s*END\s*$', caseSensitive: false).hasMatch(line),
+                  ).join('\n');
+              setDialogState(() {
+                partCount = total;
+                parts[number] = content;
+                error = null;
+                controller.clear();
+              });
+              if (parts.length == partCount) {
+                final complete = List.generate(partCount!, (index) => parts[index + 1]!).join('\n');
+                try {
+                  final decoded = jsonDecode(_cleanAiJson(complete));
+                  if (decoded is! Map<String, dynamic>) {
+                    throw const FormatException('Stitched recipe must be a JSON object.');
+                  }
+                  Navigator.pop(dialogContext, complete);
+                } on FormatException catch (exception) {
+                  setDialogState(() => error = exception.message);
+                }
+              }
+            }
+
+            return AlertDialog(
+              backgroundColor: const Color(0xFF171A24),
+              title: const Text('Paste Queue • AI JSON Parts'),
+              content: SizedBox(
+                width: 520,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      partCount == null
+                          ? 'Paste a JSON recipe or queue parts wrapped with // PART X/N and // END.'
+                          : 'Queued ${parts.length}/$partCount parts.',
+                      style: const TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: controller,
+                      minLines: 5,
+                      maxLines: 12,
+                      onChanged: (_) => setDialogState(() {}),
+                      style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                      decoration: const InputDecoration(
+                        hintText: '// PART 1/2\n{ ... }\n// END',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    if (error != null) ...[
+                      const SizedBox(height: 8),
+                      Text(error!, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () async {
+                    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+                    if (text != null) setDialogState(() => controller.text = text);
+                  },
+                  child: const Text('Paste Clipboard'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: controller.text.trim().isEmpty
+                      ? null
+                      : () => queuePart(controller.text),
+                  child: const Text('Queue / Import'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    controller.dispose();
+    if (stitched == null) return;
+    _aiJsonCtrl.text = stitched;
+    _applyGeminiBlueprint();
+  }
+
+  Future<void> _regenerateSelectedItem() async {
+    final selected = _selectedClip;
+    if (selected == null) return;
+    final feedbackController = TextEditingController();
+    final feedback = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF171A24),
+        title: const Text('Regenerate with AI'),
+        content: TextField(
+          controller: feedbackController,
+          autofocus: true,
+          minLines: 2,
+          maxLines: 4,
+          decoration: const InputDecoration(
+            hintText: 'e.g. switch to a calmer piano mood and fade slower',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, feedbackController.text.trim()),
+            child: const Text('Copy Mini-Prompt'),
+          ),
+        ],
+      ),
+    );
+    feedbackController.dispose();
+    if (feedback == null || feedback.isEmpty) return;
+    final prompt = '''Regenerate only this selected timeline item. Return ONLY the updated JSON object, preserving its id exactly; do not include markdown or any other items.
+Project duration: ${_proj.durationSec.toStringAsFixed(2)} seconds.
+Aspect ratio: ${_proj.aspectRatio}.
+Selected item:
+${const JsonEncoder.withIndent('  ').convert(selected.toJson())}
+Feedback: $feedback''';
+    await Clipboard.setData(ClipboardData(text: prompt));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Single-item AI prompt copied. Paste the updated JSON to hot-swap it.')),
+      );
+    }
+  }
+
+  void _hotSwapSelectedItem() {
+    final selected = _selectedClip;
+    if (selected == null) return;
+    try {
+      final decoded = jsonDecode(_cleanAiJson(_aiJsonCtrl.text.trim()));
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Paste one updated item JSON object.');
+      }
+      if (decoded['id'] != selected.id) {
+        throw FormatException('Expected updated JSON for id "${selected.id}".');
+      }
+      final updated = TimelineClip.fromJson({
+        ...selected.toJson(),
+        ...decoded,
+        'id': selected.id,
+      });
+      if (updated.trackType != selected.trackType) {
+        throw const FormatException('A hot-swap cannot change the selected item type.');
+      }
+      _pushUndo();
+      final index = _proj.clips.indexWhere((clip) => clip.id == selected.id);
+      setState(() => _proj.clips[index] = updated);
+      _saveProject();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Updated ${selected.id} without changing other timeline items.')),
+      );
+    } on FormatException catch (error) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not hot-swap item: ${error.message}')),
+      );
+    }
+  }
+
+  Future<void> _bindSelectedMedia() async {
+    final selected = _selectedClip;
+    if (selected == null) return;
+    final isMusic = selected.trackType == 'bgm';
+    final result = await FilePicker.platform.pickFiles(
+      type: isMusic ? FileType.audio : FileType.any,
+      allowMultiple: false,
+    );
+    final path = result?.files.firstOrNull?.path;
+    if (path == null) return;
+    if (isMusic && !MediaLoader.isAudioPath(path)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Choose a supported local audio file.')),
+      );
+      return;
+    }
+    if (!isMusic && !MediaLoader.isImagePath(path) && !MediaLoader.isVideoPath(path)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Choose a supported video or image for this B-Roll slot.')),
+      );
+      return;
+    }
+    try {
+      final media = await MediaLoader.load(
+        path,
+        projectId: _proj.id,
+        isImage: MediaLoader.isImagePath(path),
+        onLog: (message) => debugPrint('FFmpeg: $message'),
+      );
+      _pushUndo();
+      setState(() {
+        selected.mediaUri = path;
+        selected.label = path.split(Platform.pathSeparator).last;
+        if (media.splitParts.isNotEmpty) {
+          selected.paramsValues['splitParts'] = media.splitParts;
+        }
+      });
+      await _saveProject();
+      _extractAllThumbnails();
+      _extractAllWaveforms();
+    } on Exception catch (error) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not bind media: $error')),
       );
     }
   }
@@ -1445,6 +1984,7 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
     final aroll = clipsFor('aroll');
     final adj = clipsFor('adj');
     final broll = clipsFor('broll');
+    final images = clipsFor('image');
     final texts = clipsFor('text');
     final ctrl = _vp;
     final videoClip = aroll.firstOrNull;
@@ -1482,6 +2022,35 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                             child: _filterPreviewVideo(
                               _coverVideoFrame(ctrl),
                               videoClip,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                } else if (images.isNotEmpty &&
+                    File(images.first.mediaUri).existsSync()) {
+                  final imageClip = images.first;
+                  final imageAnimation = _previewAnimationValues(imageClip);
+                  videoLayers.add(
+                    Positioned.fill(
+                      child: Transform.translate(
+                        offset: Offset(
+                          canvasSize.width * (imageClip.posX + imageAnimation['dx']!),
+                          canvasSize.height * (imageClip.posY + imageAnimation['dy']!),
+                        ),
+                        child: Transform.scale(
+                          scale: imageAnimation['scale']!,
+                          child: Opacity(
+                            opacity: imageAnimation['opacity']!,
+                            child: _filterPreviewVideo(
+                              Image.file(
+                                File(imageClip.mediaUri),
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    const ColoredBox(color: Colors.black),
+                              ),
+                              imageClip,
                             ),
                           ),
                         ),
@@ -2565,12 +3134,20 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                   border: OutlineInputBorder(),
                 ),
                 items: const [
-                  DropdownMenuItem(value: 'Talking Head / Reel', child: Text('Talking Head / Reel', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'YouTube Vlog', child: Text('YouTube Vlog', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Podcast', child: Text('Podcast', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Product Review', child: Text('Product Review', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Explainer / Educational', child: Text('Explainer / Educational', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Real Estate / Office Tour', child: Text('Real Estate / Office Tour', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Product Showcase', child: Text('Product Showcase', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Cinematic Montage', child: Text('Cinematic Montage', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Image Slideshow / Photo-to-Video', child: Text('Image Slideshow / Photo-to-Video', style: TextStyle(fontSize: 11))),
+                  DropdownMenuItem(value: 'Custom', child: Text('Custom', style: TextStyle(fontSize: 11))),
                 ],
-                onChanged: (v) => setState(() => _aiVideoType = v ?? _aiVideoType),
+                onChanged: (value) {
+                  setState(() {
+                    _aiVideoType = value ?? _aiVideoType;
+                    _proj.aiVideoType = _aiVideoType;
+                  });
+                  _saveProject();
+                },
               ),
             ),
             const SizedBox(width: 8),
@@ -2599,6 +3176,21 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
             fillColor: Color(0xFF0E1016),
             border: OutlineInputBorder(),
           ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _aiCustomNoteCtrl,
+            style: const TextStyle(fontSize: 11),
+            decoration: const InputDecoration(
+              hintText: 'Custom note / creative direction (optional)...',
+              isDense: true,
+              filled: true,
+              fillColor: Color(0xFF0E1016),
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (value) {
+              _proj.aiCustomNote = value;
+            },
+          ),
         ),
         const SizedBox(height: 10),
         const Text('2. Gemini JSON Recipe', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF38BDF8))),
@@ -2616,18 +3208,31 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
           ),
         ),
         const SizedBox(height: 6),
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
           children: [
             OutlinedButton(onPressed: _copyContinuePrompt, child: const Text('+ Continue', style: TextStyle(fontSize: 11))),
-            const SizedBox(width: 6),
-            OutlinedButton(onPressed: _copyBrollListFromJson, child: const Text('Copy B-Rolls', style: TextStyle(fontSize: 11))),
-            const SizedBox(width: 6),
-            Expanded(
-              child: FilledButton(
-                style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
-                onPressed: _applyGeminiBlueprint,
-                child: const Text('Apply Blueprint', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
-              ),
+            OutlinedButton(onPressed: _copyBrollListFromJson, child: const Text('Copy JSON', style: TextStyle(fontSize: 11))),
+            OutlinedButton.icon(
+              onPressed: _queueAiJsonParts,
+              icon: const Icon(Icons.playlist_add, size: 15),
+              label: const Text('Paste Queue', style: TextStyle(fontSize: 11)),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+              onPressed: _applyGeminiBlueprint,
+              child: const Text('Apply Blueprint', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+            ),
+            OutlinedButton.icon(
+              onPressed: _hotSwapSelectedItem,
+              icon: const Icon(Icons.swap_horiz, size: 15),
+              label: const Text('Hot-swap selected', style: TextStyle(fontSize: 11)),
+            ),
+            OutlinedButton.icon(
+              onPressed: _addBgmMoodSlot,
+              icon: const Icon(Icons.music_note, size: 15),
+              label: const Text('Add BGM mood slot', style: TextStyle(fontSize: 11)),
             ),
           ],
         ),
@@ -2650,6 +3255,79 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       children: [
         if (target.trackType == 'broll') _buildBrollLayoutPicker(target),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            ActionChip(
+              avatar: const Icon(Icons.auto_awesome, size: 15),
+              label: const Text('Regenerate with AI', style: TextStyle(fontSize: 11)),
+              onPressed: _regenerateSelectedItem,
+            ),
+            if (target.trackType == 'broll')
+              ActionChip(
+                avatar: const Icon(Icons.video_library, size: 15),
+                label: const Text('Replace / Bind B-Roll', style: TextStyle(fontSize: 11)),
+                onPressed: _bindSelectedMedia,
+              ),
+            if (target.trackType == 'bgm')
+              ActionChip(
+                avatar: const Icon(Icons.library_music, size: 15),
+                label: const Text('Assign / Replace Music', style: TextStyle(fontSize: 11)),
+                onPressed: _bindSelectedMedia,
+              ),
+          ],
+        ),
+        if (target.trackType == 'bgm') ...[
+          _buildSettingSlider(
+            'Fade In',
+            target.fadeIn.clamp(0.0, 30.0).toDouble(),
+            0.0,
+            30.0,
+            (value) => target.fadeIn = value,
+          ),
+          _buildSettingSlider(
+            'Fade Out',
+            target.fadeOut.clamp(0.0, 30.0).toDouble(),
+            0.0,
+            30.0,
+            (value) => target.fadeOut = value,
+          ),
+          _buildSettingSlider(
+            'Crossfade',
+            target.crossfadeSec.clamp(0.0, 20.0).toDouble(),
+            0.0,
+            20.0,
+            (value) => target.crossfadeSec = value,
+          ),
+          _buildSettingSlider(
+            'Ducking Level',
+            target.duckingLevel.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.duckingLevel = value,
+          ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Auto-duck under dialogue', style: TextStyle(fontSize: 11)),
+            value: target.duckingEnabled,
+            onChanged: (value) {
+              setState(() => target.duckingEnabled = value);
+              _saveProject();
+            },
+          ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Loop track', style: TextStyle(fontSize: 11)),
+            value: target.loop,
+            onChanged: (value) {
+              setState(() => target.loop = value);
+              _saveProject();
+            },
+          ),
+        ],
         if (target.trackType == 'text') ...[
           _buildSettingSlider(
             'Text X',
@@ -2675,6 +3353,7 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
         ],
         if (target.trackType == 'aroll' ||
             target.trackType == 'broll' ||
+            target.trackType == 'image' ||
             target.trackType == 'adj') ...[
           const Padding(
             padding: EdgeInsets.only(top: 8, bottom: 2),
@@ -2718,6 +3397,57 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
             1.0,
             (value) => target.vignette = value,
           ),
+          _buildSettingSlider(
+            'Letterbox ratio',
+            target.letterboxRatio.clamp(0.0, 2.39).toDouble(),
+            0.0,
+            2.39,
+            (value) => target.letterboxRatio = value,
+          ),
+          _buildSettingSlider(
+            'Film grain',
+            target.filmGrain.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.filmGrain = value,
+          ),
+          _buildSettingSlider(
+            'Glow',
+            target.glowStrength.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.glowStrength = value,
+          ),
+        ],
+        if (target.trackType == 'image' || target.trackType == 'broll') ...[
+          if (target.kenBurns == null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  setState(() => target.kenBurns = KenBurns());
+                  _saveProject();
+                },
+                icon: const Icon(Icons.zoom_in, size: 15),
+                label: const Text('Add Ken Burns movement', style: TextStyle(fontSize: 11)),
+              ),
+            )
+          else ...[
+            _buildSettingSlider(
+              'Ken Burns start',
+              target.kenBurns!.startScale.clamp(1.0, 3.0).toDouble(),
+              1.0,
+              3.0,
+              (value) => target.kenBurns!.startScale = value,
+            ),
+            _buildSettingSlider(
+              'Ken Burns end',
+              target.kenBurns!.endScale.clamp(1.0, 3.0).toDouble(),
+              1.0,
+              3.0,
+              (value) => target.kenBurns!.endScale = value,
+            ),
+          ],
         ],
         Wrap(
           spacing: 6,
@@ -2728,46 +3458,33 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
               setState(() => target.speed = target.speed == 1.0 ? 1.5 : (target.speed == 1.5 ? 2.0 : 1.0));
               _saveProject();
             }),
+            ActionChip(
+              avatar: const Icon(Icons.multiple_stop, size: 15),
+              label: Text(target.speedCurve.isEmpty ? 'Add speed ramp' : 'Clear speed ramp', style: const TextStyle(fontSize: 11)),
+              onPressed: () {
+                setState(() {
+                  target.speedCurve = target.speedCurve.isEmpty
+                      ? [
+                          KeyframePoint(time: 0.0, value: 1.0),
+                          KeyframePoint(time: target.end - target.start, value: 1.5),
+                        ]
+                      : [];
+                });
+                _saveProject();
+              },
+            ),
             ActionChip(avatar: const Icon(Icons.copy, size: 15), label: const Text('Duplicate', style: TextStyle(fontSize: 11)), onPressed: () {
               _pushUndo();
               final dur = target.end - target.start;
-              _proj.clips.add(TimelineClip(
-                id: 'dup_${DateTime.now().microsecondsSinceEpoch}',
-                trackType: target.trackType,
-                mediaUri: target.mediaUri,
-                label: '${target.label} copy',
-                start: target.end,
-                end: target.end + dur,
-                inPoint: target.inPoint,
-                volume: target.volume,
-                speed: target.speed,
-                muted: target.muted,
-                layout: target.layout,
-                transition: target.transition,
-                transitionDuration: target.transitionDuration,
-                inAnimation: target.inAnimation,
-                outAnimation: target.outAnimation,
-                comboAnimation: target.comboAnimation,
-                animDuration: target.animDuration,
-                lutPath: target.lutPath,
-                posX: target.posX,
-                posY: target.posY,
-                scale: target.scale,
-                rotation: target.rotation,
-                opacity: target.opacity,
-                brightness: target.brightness,
-                contrast: target.contrast,
-                saturation: target.saturation,
-                warmth: target.warmth,
-                vignette: target.vignette,
-                textContent: target.textContent,
-                textX: target.textX,
-                textY: target.textY,
-                fontSizeRatio: target.fontSizeRatio,
-                fontId: target.fontId,
-                textStyleId: target.textStyleId,
-                textAnimId: target.textAnimId,
-              ));
+              final duplicateId = _nextTimelineId(_timelineIdPrefix(target.trackType));
+              _proj.clips.add(TimelineClip.fromJson({
+                ...target.toJson(),
+                'id': duplicateId,
+                'transitionId': '${duplicateId}_transition',
+                'label': '${target.label} copy',
+                'start': target.end,
+                'end': target.end + dur,
+              }));
               setState(() {});
               _saveProject();
             }),
@@ -2918,7 +3635,11 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
     final totalSec = math.max(20.0, _proj.durationSec + 6.0).toDouble();
     final adjClips = _proj.clips.where((c) => c.trackType == 'adj').toList();
     final arollClips = _proj.clips.where((c) => c.trackType == 'aroll').toList();
+    final imageClips = _proj.clips.where((c) => c.trackType == 'image').toList();
     final brollClips = _proj.clips.where((c) => c.trackType == 'broll').toList();
+    final graphicClips = _proj.clips
+        .where((c) => c.trackType == 'gfx' || c.trackType == 'graphics')
+        .toList();
     final audioClips = _proj.clips.where((c) => c.trackType == 'bgm' || c.trackType == 'sfx').toList();
     final textClips = _proj.clips.where((c) => c.trackType == 'text').toList();
 
@@ -2957,8 +3678,12 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 if (textClips.isNotEmpty) _buildSlimTrack(textClips, const Color(0xFF7C3AED)),
+                                if (graphicClips.isNotEmpty) _buildSlimTrack(graphicClips, const Color(0xFFDB2777)),
                                 if (adjClips.isNotEmpty) _buildSlimTrack(adjClips, const Color(0xFFD97706)),
-                                _buildMainFilmstripRow(arollClips),
+                                _buildMainFilmstripRow(
+                                  [...arollClips, ...imageClips]
+                                    ..sort((a, b) => a.start.compareTo(b.start)),
+                                ),
                                 if (brollClips.isNotEmpty) _buildSlimTrack(brollClips, const Color(0xFF2563EB)),
                                 if (audioClips.isNotEmpty) _buildSlimTrack(audioClips, const Color(0xFF0D9488), isAudio: true),
                               ],
@@ -3117,7 +3842,15 @@ ${script.isNotEmpty ? 'User Script: $script\n' : ''}Return ONLY valid JSON with:
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
-                                if (thumbs.isNotEmpty)
+                                if (c.trackType == 'image' &&
+                                    File(c.mediaUri).existsSync())
+                                  Image.file(
+                                    File(c.mediaUri),
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, __, ___) =>
+                                        const ColoredBox(color: Color(0xFF1F2638)),
+                                  )
+                                else if (thumbs.isNotEmpty)
                                   Row(
                                     children: List.generate(
                                         (w / 48).ceil().clamp(1, 16).toInt(), (ti) {
