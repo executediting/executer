@@ -15,9 +15,12 @@ import '../data/transitions_catalog.dart';
 import '../models/project_model.dart';
 import '../models/workspace_layout.dart';
 import '../services/engine_ffi.dart';
+import '../services/ffmpeg_service.dart';
 import '../services/media_loader.dart';
 import '../services/native_media.dart';
 import '../services/project_store.dart';
+import '../services/sfx_renderer.dart';
+import '../widgets/dynamic_webview_overlay.dart';
 import '../widgets/preview_cards.dart';
 
 class EditorScreen extends StatefulWidget {
@@ -58,6 +61,8 @@ class _EditorScreenState extends State<EditorScreen> {
   final Map<String, List<String>> _thumbCache = {};
   final Map<String, List<double>> _waveformCache = {};
   final Map<String, String> _waveformErrors = {};
+  final SfxRenderer _sfxRenderer = SfxRenderer();
+  Timer? _overlaySaveTimer;
   final ScrollController _tlScroll = ScrollController();
   bool _syncingScroll = false;
 
@@ -134,6 +139,7 @@ class _EditorScreenState extends State<EditorScreen> {
   @override
   void dispose() {
     _playTimer?.cancel();
+    _overlaySaveTimer?.cancel();
     _vp?.removeListener(_onVideoPlayerValueChanged);
     _vp?.dispose();
     for (final controller in _brollControllers.values) {
@@ -1728,15 +1734,19 @@ Feedback: $feedback''';
     final safeTitle = _proj.title.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
     final outputName =
         '${safeTitle}_${DateTime.now().millisecondsSinceEpoch}.mp4';
-
+    final exportClips = <Map<String, dynamic>>[];
     var progress = 0.0;
     var complete = false;
+    var preparingAudio = false;
+    var preparationStatus = 'Preparing generated sound effects';
     String? savedPath;
     String? exportError;
+    String? audioMixFallback;
+    String? mixedAudioPath;
     StateSetter? updateDialog;
     final progressSubscription = NativeMedia.exportProgressStream.listen(
       (value) {
-        progress = value;
+        progress = preparingAudio ? value * 0.1 : 0.1 + value * 0.9;
         updateDialog?.call(() {});
       },
       onError: (Object error) {
@@ -1745,21 +1755,70 @@ Feedback: $feedback''';
         updateDialog?.call(() {});
       },
     );
-    final exportFuture = NativeMedia.exportProject({
-      'outputPath': outputName,
-      'width': outputWidth,
-      'height': outputHeight,
-      'fps': fps,
-      'bitrateBps': bitrateMbps * 1000000,
-      'codec': codec.name,
-      'aspectRatio': _proj.aspectRatio,
-      'clips': _proj.clips.map((clip) => clip.toJson()).toList(),
-    }).then<void>((path) {
-      savedPath = path;
-      progress = 1.0;
-      complete = true;
+    final exportFuture = () async {
+      for (final clip in _proj.clips) {
+        final clipData = clip.toJson();
+        if (clip.trackType == 'sfx') {
+          final renderedPath = await _sfxRenderer.render(clip);
+          if (renderedPath != null) clipData['mediaUri'] = renderedPath;
+        }
+        exportClips.add(clipData);
+      }
+
+      try {
+        final tempDirectory = await getTemporaryDirectory();
+        final audioMixFile = File(
+          '${tempDirectory.path}/executer-audio-mix-${DateTime.now().microsecondsSinceEpoch}.m4a',
+        );
+        preparingAudio = true;
+        preparationStatus = 'Mixing timeline audio';
+        updateDialog?.call(() {});
+        final mixed = await FFmpegService.mixTimelineAudio(
+          clips: exportClips,
+          outputPath: audioMixFile.path,
+          durationSec: _proj.durationSec,
+          onProgress: (value) {
+            progress = value * 0.1;
+            updateDialog?.call(() {});
+          },
+          onLog: (message) => debugPrint(message),
+        );
+        preparingAudio = false;
+        if (mixed) mixedAudioPath = audioMixFile.path;
+      } catch (error) {
+        preparingAudio = false;
+        audioMixFallback = error.toString();
+        debugPrint('Using native audio mixing after FFmpeg mix failed: $error');
+      }
+
+      progress = 0.1;
+      preparationStatus = 'Rendering video with hardware encoder';
       updateDialog?.call(() {});
-    }).catchError((Object error) {
+      try {
+        savedPath = await NativeMedia.exportProject({
+          'outputPath': outputName,
+          'width': outputWidth,
+          'height': outputHeight,
+          'fps': fps,
+          'bitrateBps': bitrateMbps * 1000000,
+          'codec': codec.name,
+          'aspectRatio': _proj.aspectRatio,
+          'clips': exportClips,
+          if (mixedAudioPath != null) 'masterAudioPath': mixedAudioPath,
+        });
+        progress = 1.0;
+        complete = true;
+        updateDialog?.call(() {});
+      } finally {
+        if (mixedAudioPath != null) {
+          try {
+            await File(mixedAudioPath!).delete();
+          } on FileSystemException catch (error) {
+            debugPrint('Unable to remove temporary mixed audio: $error');
+          }
+        }
+      }
+    }().catchError((Object error) {
       exportError = error.toString();
       complete = true;
       updateDialog?.call(() {});
@@ -1785,6 +1844,14 @@ Feedback: $feedback''';
                     '${outputWidth}x$outputHeight • ${fps}fps • $bitrateMbps Mbps • ${codec.name.toUpperCase()}',
                     style: const TextStyle(color: Colors.white70, fontSize: 12),
                   ),
+                  if (!complete)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text(
+                        preparationStatus,
+                        style: const TextStyle(color: Colors.white60, fontSize: 11),
+                      ),
+                    ),
                   const SizedBox(height: 18),
                   LinearProgressIndicator(value: progress),
                   const SizedBox(height: 8),
@@ -1797,6 +1864,13 @@ Feedback: $feedback''';
                   if (exportError != null) ...[
                     const SizedBox(height: 12),
                     SelectableText(exportError!, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+                  ],
+                  if (audioMixFallback != null) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Audio mix used the native fallback.',
+                      style: TextStyle(color: Colors.amberAccent, fontSize: 11),
+                    ),
                   ],
                 ],
               ),
@@ -2003,6 +2077,56 @@ Feedback: $feedback''';
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
+                final letterboxRatio = activeClips
+                        .map((clip) => clip.letterboxRatio)
+                        .where((ratio) => ratio > 0)
+                        .fold<double>(
+                          0.0,
+                          (current, ratio) => current > ratio ? current : ratio,
+                        )
+                        .clamp(0.0, 4.0)
+                        .toDouble();
+                final letterboxBars = <Widget>[];
+                if (letterboxRatio > 0 && canvasSize.height > 0) {
+                  final canvasRatio = canvasSize.width / canvasSize.height;
+                  if (letterboxRatio > canvasRatio) {
+                    final barHeight =
+                        (canvasSize.height - canvasSize.width / letterboxRatio) / 2;
+                    letterboxBars
+                      ..add(Positioned(
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        height: barHeight,
+                        child: const ColoredBox(color: Colors.black),
+                      ))
+                      ..add(Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: barHeight,
+                        child: const ColoredBox(color: Colors.black),
+                      ));
+                  } else {
+                    final barWidth =
+                        (canvasSize.width - canvasSize.height * letterboxRatio) / 2;
+                    letterboxBars
+                      ..add(Positioned(
+                        left: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: barWidth,
+                        child: const ColoredBox(color: Colors.black),
+                      ))
+                      ..add(Positioned(
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                        width: barWidth,
+                        child: const ColoredBox(color: Colors.black),
+                      ));
+                  }
+                }
                 final videoLayers = <Widget>[
                   const Positioned.fill(child: ColoredBox(color: Colors.black)),
                 ];
@@ -2106,6 +2230,7 @@ Feedback: $feedback''';
                   fit: StackFit.expand,
                   children: [
                     Positioned.fill(child: videoComposition),
+                    ...letterboxBars,
                     ...texts.map((clip) {
                       final text = clip.textContent.isEmpty ? clip.label : clip.textContent;
                       final fontSize = canvasSize.height *
@@ -2218,6 +2343,71 @@ Feedback: $feedback''';
                         ),
                       );
                     }),
+                    if (Platform.isAndroid)
+                      ...activeClips
+                          .where((clip) => clip.htmlCode.trim().isNotEmpty)
+                          .map((clip) => Positioned.fill(
+                                child: IgnorePointer(
+                                  ignoring: clip.id != _selectedClipId,
+                                  child: Transform.translate(
+                                    offset: Offset(
+                                      canvasSize.width * clip.posX,
+                                      canvasSize.height * clip.posY,
+                                    ),
+                                    child: Transform.rotate(
+                                      angle: clip.rotation,
+                                      child: Transform.scale(
+                                        scale: clip.scale,
+                                        child: DynamicWebViewOverlay(
+                                          key: ValueKey('dynamic-overlay-${clip.id}'),
+                                          htmlCode: clip.htmlCode,
+                                          time: (_playhead - clip.start)
+                                              .clamp(0.0, clip.end - clip.start)
+                                              .toDouble(),
+                                          params: _resolvedParams(clip),
+                                          selected: clip.id == _selectedClipId,
+                                          onTransform: clip.id == _selectedClipId
+                                              ? (delta) => _updateOverlayTransform(clip, delta)
+                                              : null,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              )),
+                    if (Platform.isAndroid)
+                      Positioned(
+                        key: const ValueKey('sfx-render-host-position'),
+                        left: 0,
+                        top: 0,
+                        width: 1,
+                        height: 1,
+                        child: SfxRenderHost(
+                          key: const ValueKey('sfx-render-host'),
+                          renderer: _sfxRenderer,
+                        ),
+                      ),
+                    if (!Platform.isAndroid &&
+                        activeClips.any((clip) => clip.htmlCode.trim().isNotEmpty))
+                      Positioned(
+                        left: 8,
+                        bottom: 8,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.72),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                              child: Text(
+                                'Dynamic HTML preview is Android-only',
+                                style: TextStyle(fontSize: 10, color: Colors.white70),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 );
               },
@@ -2226,6 +2416,40 @@ Feedback: $feedback''';
         ),
       ),
     );
+  }
+
+  void _updateOverlayTransform(
+    TimelineClip clip,
+    OverlayTransformDelta delta,
+  ) {
+    if (!mounted ||
+        !delta.dx.isFinite ||
+        !delta.dy.isFinite ||
+        !delta.scale.isFinite ||
+        !delta.rotation.isFinite) {
+      return;
+    }
+    setState(() {
+      clip.posX += delta.dx;
+      clip.posY += delta.dy;
+      clip.scale = (clip.scale * delta.scale).clamp(0.05, 5.0).toDouble();
+      clip.rotation += delta.rotation;
+    });
+    _overlaySaveTimer?.cancel();
+    _overlaySaveTimer = Timer(const Duration(milliseconds: 300), _saveProject);
+  }
+
+  Map<String, dynamic> _resolvedParams(TimelineClip clip) {
+    final rawDefinitions = clip.paramsSchema['properties'] is Map
+        ? Map<String, dynamic>.from(clip.paramsSchema['properties'] as Map)
+        : clip.paramsSchema;
+    final defaults = <String, dynamic>{
+      for (final entry in rawDefinitions.entries)
+        if (entry.value is Map &&
+            (entry.value as Map).containsKey('default'))
+          entry.key: (entry.value as Map)['default'],
+    };
+    return {...defaults, ...clip.paramsValues};
   }
 
   /// Control Bar strictly BELOW preview with Frame Step (-1f / +1f)
@@ -3276,6 +3500,12 @@ Feedback: $feedback''';
                 label: const Text('Assign / Replace Music', style: TextStyle(fontSize: 11)),
                 onPressed: _bindSelectedMedia,
               ),
+            if (target.paramsSchema.isNotEmpty)
+              ActionChip(
+                avatar: const Icon(Icons.tune, size: 15),
+                label: const Text('Edit parameters', style: TextStyle(fontSize: 11)),
+                onPressed: () => _showParameterInspector(target),
+              ),
           ],
         ),
         if (target.trackType == 'bgm') ...[
@@ -3524,6 +3754,231 @@ Feedback: $feedback''';
           ],
         ),
       ],
+    );
+  }
+
+  Future<void> _showParameterInspector(TimelineClip clip) async {
+    final rawDefinitions = clip.paramsSchema['properties'] is Map
+        ? Map<String, dynamic>.from(clip.paramsSchema['properties'] as Map)
+        : clip.paramsSchema;
+    final definitions = rawDefinitions.entries.where((entry) => entry.value is Map).toList();
+    if (definitions.isEmpty) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF151822),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) => SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              14,
+              16,
+              MediaQuery.of(sheetContext).viewInsets.bottom + 16,
+            ),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(sheetContext).size.height * 0.72,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${clip.label} parameters',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 12),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: definitions.map((entry) {
+                        final key = entry.key;
+                        final schema = Map<String, dynamic>.from(entry.value as Map);
+                        final label = schema['title'] as String? ??
+                            schema['label'] as String? ??
+                            key;
+                        final type = (schema['type'] as String? ??
+                                schema['control'] as String? ??
+                                'text')
+                            .toLowerCase();
+                        final current = clip.paramsValues[key] ?? schema['default'];
+
+                        void update(Object? value) {
+                          setState(() => clip.paramsValues[key] = value);
+                          setSheetState(() {});
+                          _overlaySaveTimer?.cancel();
+                          _overlaySaveTimer =
+                              Timer(const Duration(milliseconds: 300), _saveProject);
+                        }
+
+                        if (type == 'color') {
+                          final color = _parameterColor(current?.toString());
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(label, style: const TextStyle(fontSize: 13)),
+                            trailing: OutlinedButton.icon(
+                              onPressed: () async {
+                                final picked = await _pickParameterColor(sheetContext, color);
+                                if (picked != null) {
+                                  update('#${picked.value.toRadixString(16).substring(2)}');
+                                }
+                              },
+                              icon: Icon(Icons.circle, color: color, size: 18),
+                              label: Text(current?.toString() ?? '#FFFFFFFF'),
+                            ),
+                          );
+                        }
+                        if (type == 'select') {
+                          final rawOptions = schema['options'] ?? schema['enum'];
+                          final options = rawOptions is List
+                              ? rawOptions.map((option) {
+                                  if (option is Map) {
+                                    return MapEntry(
+                                      option['value']?.toString() ?? '',
+                                      option['label']?.toString() ??
+                                          option['value']?.toString() ??
+                                          '',
+                                    );
+                                  }
+                                  return MapEntry(option.toString(), option.toString());
+                                }).where((option) => option.key.isNotEmpty).toList()
+                              : <MapEntry<String, String>>[];
+                          if (options.isEmpty) return const SizedBox.shrink();
+                          final selectedValue = options.any((item) => item.key == current)
+                              ? current.toString()
+                              : options.first.key;
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: DropdownButtonFormField<String>(
+                              value: selectedValue,
+                              decoration: InputDecoration(
+                                labelText: label,
+                                filled: true,
+                                fillColor: const Color(0xFF0E1016),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                              items: options
+                                  .map((option) => DropdownMenuItem(
+                                        value: option.key,
+                                        child: Text(option.value),
+                                      ))
+                                  .toList(),
+                              onChanged: (value) {
+                                if (value != null) update(value);
+                              },
+                            ),
+                          );
+                        }
+                        if (type == 'slider' || type == 'number') {
+                          final minValue = (schema['min'] as num?)?.toDouble() ?? 0.0;
+                          final maxValue = (schema['max'] as num?)?.toDouble() ?? 1.0;
+                          if (!minValue.isFinite ||
+                              !maxValue.isFinite ||
+                              maxValue <= minValue) {
+                            return ListTile(
+                              title: Text(label),
+                              subtitle: const Text('Invalid parameter range.'),
+                            );
+                          }
+                          final value = ((current is num ? current.toDouble() : null) ??
+                                  (schema['default'] as num?)?.toDouble() ??
+                                  minValue)
+                              .clamp(minValue, maxValue)
+                              .toDouble();
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('$label  ${value.toStringAsFixed(2)}'),
+                              Slider(
+                                value: value,
+                                min: minValue,
+                                max: maxValue,
+                                onChanged: update,
+                                onChangeEnd: (_) => _saveProject(),
+                              ),
+                            ],
+                          );
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: TextFormField(
+                            key: ValueKey('${clip.id}-$key'),
+                            initialValue: current?.toString() ?? '',
+                            maxLines: type == 'text' ? 3 : 1,
+                            decoration: InputDecoration(
+                              labelText: label,
+                              filled: true,
+                              fillColor: const Color(0xFF0E1016),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                            ),
+                            onChanged: update,
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Color _parameterColor(String? value) {
+    if (value != null) {
+      final numeric = int.tryParse(value);
+      if (numeric != null && numeric > 0) return Color(numeric);
+    }
+    var hex = (value ?? '').trim().replaceFirst('#', '');
+    if (hex.startsWith('0x') || hex.startsWith('0X')) hex = hex.substring(2);
+    if (hex.length == 6) hex = 'FF$hex';
+    if (hex.length != 8) return Colors.white;
+    final parsed = int.tryParse(hex, radix: 16);
+    return parsed == null ? Colors.white : Color(parsed);
+  }
+
+  Future<Color?> _pickParameterColor(BuildContext context, Color initial) {
+    const palette = <Color>[
+      Colors.white,
+      Colors.black,
+      Color(0xFFFF5252),
+      Color(0xFFFFAB40),
+      Color(0xFFFFEE58),
+      Color(0xFF69F0AE),
+      Color(0xFF40C4FF),
+      Color(0xFF7C4DFF),
+      Color(0xFFF48FB1),
+      Color(0xFFBDBDBD),
+    ];
+    return showDialog<Color>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Choose color'),
+        content: Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: palette
+              .map((color) => InkWell(
+                    onTap: () => Navigator.pop(dialogContext, color),
+                    child: CircleAvatar(
+                      backgroundColor: color,
+                      radius: 16,
+                      child: color == initial
+                          ? const Icon(Icons.check, size: 17, color: Colors.black)
+                          : null,
+                    ),
+                  ))
+              .toList(),
+        ),
+      ),
     );
   }
 

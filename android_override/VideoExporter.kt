@@ -191,6 +191,10 @@ internal class VideoExporter(
     )
     private data class VolumeKeyframe(val time: Double, val value: Double, val easing: String)
     private data class VideoMuxState(var track: Int = -1, var started: Boolean = false)
+
+    private fun Clip.transitionName(): String =
+        string("xfadeName").ifBlank { string("transition", "cut") }.lowercase()
+
     fun export(config: Map<String, Any?>): String {
         val width = (config["width"] as? Number)?.toInt() ?: 1920
         val height = (config["height"] as? Number)?.toInt() ?: 1080
@@ -250,7 +254,12 @@ internal class VideoExporter(
         val videoFile = File(workDir, "video.mp4")
         val audioFile = File(workDir, "audio.mp4")
         val outputFile = File(workDir, "output.mp4")
+        val suppliedAudioPath = config["masterAudioPath"] as? String
+        val suppliedAudio = suppliedAudioPath?.takeIf { it.isNotBlank() }?.let { File(it) }
         try {
+            require(suppliedAudio == null || suppliedAudio.isFile) {
+                "The supplied mixed audio file does not exist: $suppliedAudioPath"
+            }
             val luts = mutableMapOf<String, CubeLut>()
             for (path in clips.map { it.string("lutPath") }.distinct()) {
                 if (path.isBlank() || path.equals("none", ignoreCase = true) ||
@@ -268,19 +277,21 @@ internal class VideoExporter(
             }
             encodeVideo(videoFile, videoClips, clips, luts, width, height, fps, bitrate, codec, frameCount)
             onProgress(0.82)
-            val decodedAudio = mutableListOf<AudioPcm>()
-            for ((index, clip) in audioClips.withIndex()) {
-                if (!clip.bool("muted") && clip.number("volume", 1.0) > 0.0) {
-                    val pcm = File(workDir, "audio-$index.pcm")
-                    val frames = decodeAudio(clip, pcm)
-                    if (frames > 0) decodedAudio += AudioPcm(clip, pcm, frames, parseVolumeKeyframes(clip))
+            if (suppliedAudio == null) {
+                val decodedAudio = mutableListOf<AudioPcm>()
+                for ((index, clip) in audioClips.withIndex()) {
+                    if (!clip.bool("muted") && clip.number("volume", 1.0) > 0.0) {
+                        val pcm = File(workDir, "audio-$index.pcm")
+                        val frames = decodeAudio(clip, pcm)
+                        if (frames > 0) decodedAudio += AudioPcm(clip, pcm, frames, parseVolumeKeyframes(clip))
+                    }
+                    onProgress(0.82 + 0.06 * (index + 1).toDouble() / max(1, audioClips.size))
                 }
-                onProgress(0.82 + 0.06 * (index + 1).toDouble() / max(1, audioClips.size))
+                if (decodedAudio.isNotEmpty()) {
+                    encodeMixedAudio(audioFile, decodedAudio, duration)
+                }
             }
-            if (decodedAudio.isNotEmpty()) {
-                encodeMixedAudio(audioFile, decodedAudio, duration)
-            }
-            mergeTracks(videoFile, if (audioFile.exists()) audioFile else null, outputFile)
+            mergeTracks(videoFile, suppliedAudio ?: audioFile.takeIf { it.exists() }, outputFile)
             onProgress(0.96)
             val published = publish(outputFile, config["outputPath"] as? String)
             onProgress(1.0)
@@ -425,7 +436,7 @@ internal class VideoExporter(
 
     private fun drawTransitionOverlays(canvas: Canvas, active: List<Clip>, time: Double, width: Int, height: Int) {
         for (clip in active) {
-            val name = clip.string("transition").lowercase()
+            val name = clip.transitionName()
             val flash = name.contains("flash") || name.contains("flare") || name.contains("overexpose") ||
                 name.contains("light_leak") || name.contains("strobe")
             val glitch = name.contains("glitch") || name.contains("tear") || name.contains("tracking") ||
@@ -1626,7 +1637,7 @@ internal class VideoExporter(
                 "split-bottom" -> RectF(0f, height / 2f, width.toFloat(), height.toFloat())
                 else -> RectF(0f, 0f, width.toFloat(), height.toFloat())
             }
-            val transition = clip.string("transition", "cut").lowercase()
+            val transition = clip.transitionName()
             val transDuration = clip.number("transitionDuration", 0.5).coerceIn(0.0, clip.duration)
             val inProgress = if (transition == "cut" || transDuration <= 0.0) 1.0
                 else ((time - clip.start) / transDuration).coerceIn(0.0, 1.0)
