@@ -81,6 +81,9 @@ internal class VideoExporter(
         fun number(key: String, default: Double) = (data[key] as? Number)?.toDouble() ?: default
         fun string(key: String, default: String = "") = data[key] as? String ?: default
         fun bool(key: String, default: Boolean = false) = data[key] as? Boolean ?: default
+        fun transitionName(): String =
+            string("xfadeName").ifBlank { string("transition", "cut") }.lowercase()
+
         fun sourceTimeAt(time: Double): Double {
             val elapsed = (time - start).coerceIn(0.0, duration)
             val points = (data["speedCurve"] as? List<*>)?.mapNotNull { item ->
@@ -191,9 +194,6 @@ internal class VideoExporter(
     )
     private data class VolumeKeyframe(val time: Double, val value: Double, val easing: String)
     private data class VideoMuxState(var track: Int = -1, var started: Boolean = false)
-
-    private fun Clip.transitionName(): String =
-        string("xfadeName").ifBlank { string("transition", "cut") }.lowercase()
 
     fun export(config: Map<String, Any?>): String {
         val width = (config["width"] as? Number)?.toInt() ?: 1920
