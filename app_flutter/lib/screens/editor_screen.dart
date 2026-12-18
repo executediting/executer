@@ -525,6 +525,7 @@ class _EditorScreenState extends State<EditorScreen> {
             }
           });
           _scrollTimelineTo(_playhead);
+          _syncVideoPlayerToPlayhead();
           _syncBrollVideoControllers();
         });
       }
