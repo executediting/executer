@@ -13,10 +13,11 @@ class ExecutorStudioV2App extends StatelessWidget {
   Widget build(BuildContext context) {
     const accent = Color(0xFF00E5FF);
     const background = Color(0xFF04050A);
+    final baseTheme = ThemeData.dark(useMaterial3: true);
     return MaterialApp(
       title: 'Executer Pro',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true).copyWith(
+      theme: baseTheme.copyWith(
         colorScheme: ColorScheme.fromSeed(
           seedColor: accent,
           brightness: Brightness.dark,
@@ -30,7 +31,7 @@ class ExecutorStudioV2App extends StatelessWidget {
         canvasColor: background,
         cardColor: const Color(0xFF161926),
         dividerColor: Colors.white.withValues(alpha: 0.09),
-        fontFamily: 'Roboto',
+        textTheme: baseTheme.textTheme.apply(fontFamily: 'Roboto'),
       ),
       home: const ProjectsHubScreen(),
     );
