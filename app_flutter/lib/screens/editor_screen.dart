@@ -15,6 +15,7 @@ import '../data/transitions_catalog.dart';
 import '../models/project_model.dart';
 import '../models/workspace_layout.dart';
 import '../services/engine_ffi.dart';
+import '../services/ai_recipe_parser.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/media_loader.dart';
 import '../services/native_media.dart';
@@ -51,6 +52,8 @@ class _EditorScreenState extends State<EditorScreen> {
 
   String? _selectedClipId;
   bool _applyToAdjLayer = false;
+  bool _rippleShift = false;
+  int _keyframeIndex = -1;
 
   // Real Video Player + Filmstrip Cache
   VideoPlayerController? _vp;
@@ -64,7 +67,12 @@ class _EditorScreenState extends State<EditorScreen> {
   final SfxRenderer _sfxRenderer = SfxRenderer();
   Timer? _overlaySaveTimer;
   final ScrollController _tlScroll = ScrollController();
+  final GlobalKey _trashDropZoneKey = GlobalKey();
   bool _syncingScroll = false;
+  String? _draggingClipId;
+  double? _dragOriginalStart;
+  bool _dragOverTrash = false;
+  final Set<String> _lockedTracks = {};
 
   // Bottom dock active sheet on Phone
   String _mobileSheet = 'none';
@@ -86,12 +94,13 @@ class _EditorScreenState extends State<EditorScreen> {
   String _styleCategory = 'All';
   String _textAnimPhase = 'In';
 
-  // Old-app 2-step Gemini AI Studio state
+  // Gemini AI Edit workflow state
   String _aiVideoType = 'Explainer / Educational';
   bool _aiBrollSplit = true;
   final TextEditingController _aiScriptCtrl = TextEditingController();
   final TextEditingController _aiJsonCtrl = TextEditingController();
   final TextEditingController _aiCustomNoteCtrl = TextEditingController();
+  final List<String> _queuedAiJsonParts = [];
 
   final List<PluginItem> _plugins = [
     const PluginItem(id: 'lut_1', name: 'Teal & Orange Cinema', kind: PluginKind.cubeLut, path: 'builtin://teal_orange.cube'),
@@ -126,9 +135,6 @@ class _EditorScreenState extends State<EditorScreen> {
     _layouts = WorkspaceLayout.builtInPresets();
     _activeLayout = _layouts.first;
     _loadSavedLayouts();
-    if (_proj.clips.isNotEmpty) {
-      _selectedClipId = _proj.clips.first.id;
-    }
     EngineFfi.instance.openProject(_proj.id, '${widget.store.rootPath}/${_proj.id}.json');
     _tlScroll.addListener(_onTimelineScroll);
     _syncVideoPlayerToPlayhead();
@@ -167,19 +173,37 @@ class _EditorScreenState extends State<EditorScreen> {
   void _onTimelineScroll() {
     if (_syncingScroll) return;
     if (_playing) _pausePlayback();
-    final total = math.max(10.0, _proj.durationSec);
-    final t = (_tlScroll.offset / _pxPerSec).clamp(0.0, total).toDouble();
+    final t = _clampPlayhead(_tlScroll.offset / _pxPerSec);
     if ((t - _playhead).abs() > 0.01) {
       setState(() => _playhead = t);
       _syncVideoPlayerToPlayhead();
+      if (_selectedClip != null) _scrollTimelineTo(t);
     }
+  }
+
+  double _clampPlayhead(double value) {
+    final total = math.max(0.0, _proj.durationSec).toDouble();
+    final selected = _selectedClip;
+    final minTime = selected?.start.clamp(0.0, total).toDouble() ?? 0.0;
+    final maxTime = selected?.end.clamp(minTime, total).toDouble() ?? total;
+    return value.clamp(minTime, maxTime).toDouble();
+  }
+
+  void _seekTimeline(double value) {
+    if (_playing) _pausePlayback();
+    final next = _clampPlayhead(value);
+    setState(() => _playhead = next);
+    _scrollTimelineTo(next);
+    _syncVideoPlayerToPlayhead();
   }
 
   void _scrollTimelineTo(double t) {
     if (!_tlScroll.hasClients) return;
     _syncingScroll = true;
     final target =
-        (t * _pxPerSec).clamp(0.0, _tlScroll.position.maxScrollExtent).toDouble();
+        (_clampPlayhead(t) * _pxPerSec)
+            .clamp(0.0, _tlScroll.position.maxScrollExtent)
+            .toDouble();
     _tlScroll.jumpTo(target);
     _syncingScroll = false;
   }
@@ -197,7 +221,7 @@ class _EditorScreenState extends State<EditorScreen> {
         final frames = await NativeMedia.extractThumbnails(
           videoPath: c.mediaUri,
           outDir: thumbDir,
-          count: 8,
+          count: 32,
         );
         if (frames.isNotEmpty && mounted) {
           setState(() => _thumbCache[c.mediaUri] = frames);
@@ -438,7 +462,7 @@ class _EditorScreenState extends State<EditorScreen> {
     final clipPosition = ((positionSec - active.inPoint) / active.speed)
         .clamp(0.0, active.end - active.start)
         .toDouble();
-    final next = (active.start + clipPosition).clamp(0.0, _proj.durationSec).toDouble();
+    final next = _clampPlayhead(active.start + clipPosition);
     if ((next - _playhead).abs() > 0.005) {
       setState(() => _playhead = next);
       _scrollTimelineTo(next);
@@ -462,8 +486,7 @@ class _EditorScreenState extends State<EditorScreen> {
   void _stepFrame(int deltaFrames) {
     if (_playing) _pausePlayback();
     final step = 1.0 / math.max(24, _proj.exportFps);
-    final total = math.max(10.0, _proj.durationSec);
-    final next = (_playhead + deltaFrames * step).clamp(0.0, total).toDouble();
+    final next = _clampPlayhead(_playhead + deltaFrames * step);
     setState(() => _playhead = next);
     _scrollTimelineTo(next);
     _syncVideoPlayerToPlayhead();
@@ -815,6 +838,219 @@ class _EditorScreenState extends State<EditorScreen> {
     return null;
   }
 
+  void _selectClip(TimelineClip clip) {
+    setState(() {
+      _selectedClipId = clip.id;
+      _playhead = clip.start.clamp(0.0, _proj.durationSec).toDouble();
+      _applyToAdjLayer = clip.trackType == 'adj';
+    });
+    _scrollTimelineTo(_playhead);
+    _syncVideoPlayerToPlayhead();
+  }
+
+  void _clearClipSelection() {
+    setState(() {
+      _selectedClipId = null;
+      _mobileSheet = 'none';
+    });
+  }
+
+  void _deleteSelectedClip() {
+    final target = _selectedClip;
+    if (target == null) return;
+    _pushUndo();
+    setState(() {
+      _proj.clips.removeWhere((clip) => clip.id == target.id);
+      _selectedClipId = null;
+      _mobileSheet = 'none';
+    });
+    _saveProject();
+    _syncVideoPlayerToPlayhead();
+  }
+
+  void _duplicateSelectedClip() {
+    final target = _selectedClip;
+    if (target == null) return;
+    _pushUndo();
+    final duration = target.end - target.start;
+    final id = _nextTimelineId(_timelineIdPrefix(target.trackType));
+    final duplicate = TimelineClip.fromJson({
+      ...target.toJson(),
+      'id': id,
+      'transitionId': '${id}_transition',
+      'label': '${target.label} copy',
+      'start': target.end,
+      'end': target.end + duration,
+    });
+    setState(() {
+      _proj.clips.add(duplicate);
+      _selectedClipId = duplicate.id;
+    });
+    _saveProject();
+    _selectClip(duplicate);
+  }
+
+  void _convertSelectedTrack() {
+    final selected = _selectedClip;
+    if (selected == null ||
+        (selected.trackType != 'aroll' && selected.trackType != 'broll')) {
+      return;
+    }
+    _pushUndo();
+    final nextType = selected.trackType == 'aroll' ? 'broll' : 'aroll';
+    final converted = TimelineClip.fromJson({
+      ...selected.toJson(),
+      'trackType': nextType,
+      'layout': nextType == 'broll' ? 'pip' : 'fullscreen',
+    });
+    final index = _proj.clips.indexWhere((clip) => clip.id == selected.id);
+    if (index < 0) return;
+    setState(() {
+      _proj.clips[index] = converted;
+      _selectedClipId = converted.id;
+    });
+    _saveProject();
+    _syncVideoPlayerToPlayhead();
+    _syncBrollVideoControllers();
+  }
+
+  void _extractSelectedAudio() {
+    final selected = _selectedClip;
+    if (selected == null ||
+        (selected.trackType != 'aroll' && selected.trackType != 'broll') ||
+        !MediaLoader.isVideoPath(selected.mediaUri)) {
+      return;
+    }
+    _pushUndo();
+    final id = _nextTimelineId('sfx');
+    final extracted = TimelineClip.fromJson({
+      ...selected.toJson(),
+      'id': id,
+      'transitionId': '${id}_transition',
+      'trackType': 'sfx',
+      'label': '${selected.label} audio',
+      'duckingEnabled': false,
+    });
+    setState(() {
+      _proj.clips.add(extracted);
+      _selectedClipId = extracted.id;
+    });
+    _saveProject();
+  }
+
+  void _shiftClipTime(TimelineClip clip, double delta) {
+    _pushUndo();
+    final oldStart = clip.start;
+    final oldEnd = clip.end;
+    final nextStart = math.max(0.0, oldStart + delta).toDouble();
+    final appliedDelta = nextStart - oldStart;
+    setState(() {
+      clip.start = nextStart;
+      clip.end = oldEnd + appliedDelta;
+      if (_rippleShift && appliedDelta != 0.0) {
+        for (final downstream in _proj.clips.where(
+          (other) => other.id != clip.id && other.start >= oldEnd,
+        )) {
+          downstream.start = math.max(0.0, downstream.start + appliedDelta)
+              .toDouble();
+          downstream.end = math.max(
+            downstream.start + 0.1,
+            downstream.end + appliedDelta,
+          ).toDouble();
+        }
+      }
+      _playhead = _clampPlayhead(_playhead);
+    });
+    _saveProject();
+  }
+
+  void _setClipStart(TimelineClip clip, double start) {
+    final oldStart = clip.start;
+    final oldEnd = clip.end;
+    final nextStart = math.max(0.0, start).toDouble();
+    final appliedDelta = nextStart - oldStart;
+    setState(() {
+      clip.start = nextStart;
+      clip.end = oldEnd + appliedDelta;
+      if (_rippleShift && appliedDelta != 0.0) {
+        for (final downstream in _proj.clips.where(
+          (other) => other.id != clip.id && other.start >= oldEnd,
+        )) {
+          downstream.start = math.max(0.0, downstream.start + appliedDelta)
+              .toDouble();
+          downstream.end = math.max(
+            downstream.start + 0.1,
+            downstream.end + appliedDelta,
+          ).toDouble();
+        }
+      }
+      _playhead = _clampPlayhead(_playhead);
+    });
+  }
+
+  void _setClipEnd(TimelineClip clip, double end) {
+    setState(() {
+      clip.end = math.max(clip.start + 0.1, end).toDouble();
+      _playhead = _clampPlayhead(_playhead);
+    });
+  }
+
+  void _addVolumeKeyframe(TimelineClip clip) {
+    _pushUndo();
+    final time = (_playhead - clip.start)
+        .clamp(0.0, clip.end - clip.start)
+        .toDouble();
+    final existingIndex = clip.volumeKeyframes.indexWhere(
+      (keyframe) => (keyframe.time - time).abs() <= 0.02,
+    );
+    setState(() {
+      final point = KeyframePoint(time: time, value: clip.volume);
+      if (existingIndex >= 0) {
+        clip.volumeKeyframes[existingIndex] = point;
+        _keyframeIndex = existingIndex;
+      } else {
+        clip.volumeKeyframes.add(point);
+        clip.volumeKeyframes.sort((a, b) => a.time.compareTo(b.time));
+        _keyframeIndex = clip.volumeKeyframes.indexOf(point);
+      }
+    });
+    _saveProject();
+  }
+
+  void _stepVolumeKeyframe(TimelineClip clip, int delta) {
+    if (clip.volumeKeyframes.isEmpty) return;
+    final current = _keyframeIndex < 0
+        ? clip.volumeKeyframes.indexWhere(
+            (keyframe) => keyframe.time >= _playhead - clip.start,
+          )
+        : _keyframeIndex;
+    final next = (current + delta)
+        .clamp(0, clip.volumeKeyframes.length - 1)
+        .toInt();
+    setState(() {
+      _keyframeIndex = next;
+      _playhead = (clip.start + clip.volumeKeyframes[next].time)
+          .clamp(clip.start, clip.end)
+          .toDouble();
+    });
+    _scrollTimelineTo(_playhead);
+    _syncVideoPlayerToPlayhead();
+  }
+
+  void _deleteVolumeKeyframe(TimelineClip clip) {
+    if (_keyframeIndex < 0 || _keyframeIndex >= clip.volumeKeyframes.length) {
+      return;
+    }
+    _pushUndo();
+    setState(() {
+      clip.volumeKeyframes.removeAt(_keyframeIndex);
+      _keyframeIndex = clip.volumeKeyframes.isEmpty
+          ? -1
+          : _keyframeIndex.clamp(0, clip.volumeKeyframes.length - 1).toInt();
+    });
+    _saveProject();
+  }
+
   TimelineClip _ensureTargetClipOrAdjLayer() {
     if (_applyToAdjLayer) {
       final existingAdj = _proj.clips.where((c) => c.trackType == 'adj' && _playhead >= c.start && _playhead <= c.end).toList();
@@ -894,14 +1130,7 @@ class _EditorScreenState extends State<EditorScreen> {
     }
 
     _pushUndo();
-    final cursor = isAudio && trackType == 'bgm'
-        ? _playhead
-        : _proj.clips
-            .where((clip) =>
-                clip.trackType == trackType ||
-                trackType == 'aroll' && clip.trackType == 'image')
-            .fold(0.0, (end, clip) => math.max(end, clip.end).toDouble());
-    var nextCursor = cursor;
+    var nextCursor = _playhead;
     String? importError;
     for (final file in files) {
       final path = file.path!;
@@ -1070,8 +1299,8 @@ class _EditorScreenState extends State<EditorScreen> {
     }
   }
 
-  // ==================== OLD APP 2-STEP GEMINI AI WORKFLOW ====================
-  void _copyGeminiMasterPrompt() {
+  // ==================== GEMINI AI WORKFLOW ====================
+  String _buildGeminiMasterPrompt() {
     _proj.aiVideoType = _aiVideoType;
     _proj.aiCustomNote = _aiCustomNoteCtrl.text;
     _saveProject();
@@ -1099,26 +1328,32 @@ class _EditorScreenState extends State<EditorScreen> {
     for (final clip in _proj.clips.where(
       (item) => item.trackType == 'aroll' || item.trackType == 'image',
     )) {
+      final duration = (clip.end - clip.start).toStringAsFixed(1);
+      final assetAspect = clip.paramsValues['sourceAspectRatio'] ??
+          clip.paramsValues['aspectRatio'] ??
+          _proj.aspectRatio;
       final chunks = clip.paramsValues['splitParts'];
       if (chunks is List && chunks.isNotEmpty) {
         for (final part in chunks.whereType<Map>()) {
           final start = clip.start + ((part['globalStartSec'] as num?)?.toDouble() ?? 0.0);
           final end = clip.start + ((part['globalEndSec'] as num?)?.toDouble() ?? start);
           sourceLines.add(
-            '${clip.label} Part ${part['index'] ?? ''} = ${_fmtTime(start)}–${_fmtTime(end)} '
+            '${clip.label} Part ${part['index'] ?? ''}: actual duration ${duration}s, '
+            'aspect ratio $assetAspect, global ${_fmtTime(start)}–${_fmtTime(end)} '
             '(source ${_fmtTime((part['globalStartSec'] as num?)?.toDouble() ?? 0.0)}–'
             '${_fmtTime((part['globalEndSec'] as num?)?.toDouble() ?? 0.0)}): ${part['path'] ?? ''}',
           );
         }
       } else {
         sourceLines.add(
-          '${clip.label}: global ${_fmtTime(clip.start)}–${_fmtTime(clip.end)} '
+          '${clip.label}: actual duration ${duration}s, aspect ratio $assetAspect, '
+          'global ${_fmtTime(clip.start)}–${_fmtTime(clip.end)} '
           '(${clip.trackType == 'image' ? 'image' : 'video'} source)',
         );
       }
     }
     final customNote = _aiCustomNoteCtrl.text.trim();
-    final prompt = '''You are the timeline editor for Executer Pro.
+    return '''You are the timeline editor for Executer Pro. Return exactly FOUR numbered steps in this order; do not omit a step or add commentary.
 Project: ${_proj.aspectRatio}, actual total duration ${dur}s, video type: $_aiVideoType.
 Strict module flags: {$flags}.
 $instructions
@@ -1127,39 +1362,80 @@ ${script.isEmpty ? '' : 'User script: $script\n'}
 Media sources and project-global timestamp offsets:
 ${sourceLines.isEmpty ? '(No media sources are loaded yet.)' : sourceLines.join('\n')}
 For split videos, wait until ALL listed parts have been uploaded before returning any JSON. Interpret every timestamp on the full project timeline; use the global offsets above, never restart timestamps at a chunk boundary.
-Return a JSON object with cuts, brolls, captions, bgmTracks, sfx, graphics and beatMarkers. Every timeline object must have a unique stable id and start/end timestamps. For BGM include musicMood, fadeIn, fadeOut, duckingEnabled, duckingLevel (0.0–1.0), crossfadeSec, loop, and volumeKeyframes. For cinematic edits include beatMarkers (seconds), speedCurve keyframes and kenBurns startScale/endScale/startX/endX/startY/endY as appropriate.
-Split large responses into approximately 200-line chunks using // PART X/N as the first line and // END after each chunk (also use // PART 1/1 for short responses). Keep JSON content intact across chunks; do not emit commentary.
-Example shape:
-{"cuts":[{"start":0.0,"end":4.5,"keep":true}],"brolls":[{"id":"clip_01","slotId":"slot_01","start":2.0,"end":5.0,"layout":"${_aiBrollSplit ? 'split-left' : 'pip'}","transition":"zoom_in","prompt":"visual description"}],"captions":[{"id":"txt_01","start":0.5,"end":2.5,"text":"Opening hook"}],"bgmTracks":[{"id":"bgm_01","start":0.0,"end":$dur,"musicMood":"warm piano","fadeIn":2.0,"fadeOut":3.0,"duckingEnabled":true,"duckingLevel":0.25,"crossfadeSec":1.5,"loop":true,"volumeKeyframes":[]}],"sfx":[],"graphics":[],"beatMarkers":[]}''';
-    Clipboard.setData(ClipboardData(text: prompt));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Gemini Master Prompt copied! Paste it in Gemini app with your video.')),
+STEP 1 — TIMESTAMPS & CUT SHEET
+List kept cuts as start → end, speed ramps, and beat markers in a clean fenced copy-paste code block. All times are project-global seconds.
+\`\`\`text
+KEPT CUT 01: 0.0 → 4.5
+SPEED RAMP 01: time=2.0s, speed=1.5x
+BEAT MARKERS: 1.0, 2.5, 4.0
+\`\`\`
+
+STEP 2 — BACKGROUND MUSIC (BGM) PLAN
+Describe mood, genre/BPM, start → end, auto-cut clipStart → clipEnd, fade in/out, ducking level, and search keywords in one clean fenced copy-paste block. Include a stable id for every track.
+\`\`\`text
+id=bgm_01 | mood=warm piano | genre=cinematic | BPM=90
+time=0.0 → $dur | auto-cut clipStart=0.0 → clipEnd=$dur
+fadeIn=2.0s | fadeOut=3.0s | ducking=true | duckingLevel=0.25
+search keywords=warm piano, cinematic underscore
+\`\`\`
+
+STEP 3 — EXTERNAL B-ROLL PROMPTS
+For every external B-Roll, output its own separately numbered fenced copy-paste block, ready for Meta AI / Flow / Pixabay. Include slotId, time range, layout, aspect ratio, and the complete generation/search prompt. Omit B-Roll when allow_broll is false.
+\`\`\`text
+B-ROLL 01
+id=broll_01 | slotId=slot_01 | time=2.0 → 5.0
+layout=${_aiBrollSplit ? 'split-left' : 'pip'} | aspectRatio=${_proj.aspectRatio}
+prompt=Describe the exact visual, subject, camera movement, lighting, and style.
+\`\`\`
+
+STEP 4 — UNIFIED JSON BLUEPRINT (LAST)
+Return one valid JSON object with cuts, brolls, captions, bgmTracks, sfx, graphics, and beatMarkers. Every timeline item has a unique stable id and start/end. Keep IDs and timestamps consistent with Steps 1–3. BGM items include musicMood, fadeIn, fadeOut, duckingEnabled, duckingLevel (0.0–1.0), crossfadeSec, loop, volumeKeyframes, and optional source auto-cut clipStart/clipEnd. Preserve optional color grading fields such as exposure, brightness, contrast, highlights, shadows, whites, blacks, saturation, vibrance, temperature, tint, sharpness, clarity, lift/gamma/gain, HSL channels, curves, LUT, vignette, filmGrain, and glowStrength.
+Split JSON into approximately 200-line parts without breaking JSON content. Put every part in its own fenced copy-paste code block, with // PART X/N first and // END last (use // PART 1/1 for a short response). Return no commentary.
+\`\`\`json
+// PART 1/1
+{"cuts":[{"start":0.0,"end":4.5,"keep":true}],"brolls":[{"id":"broll_01","slotId":"slot_01","start":2.0,"end":5.0,"layout":"${_aiBrollSplit ? 'split-left' : 'pip'}","prompt":"visual description"}],"captions":[{"id":"caption_01","start":0.5,"end":2.5,"text":"Opening hook"}],"bgmTracks":[{"id":"bgm_01","start":0.0,"end":$dur,"musicMood":"warm piano","fadeIn":2.0,"fadeOut":3.0,"duckingEnabled":true,"duckingLevel":0.25,"crossfadeSec":1.5,"loop":true,"volumeKeyframes":[]}],"sfx":[],"graphics":[],"beatMarkers":[]}
+// END
+\`\`\`''';
+  }
+
+  Future<void> _copyGeminiMasterPrompt() async {
+    final prompt = _buildGeminiMasterPrompt();
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1019),
+        title: const Text('Full Gemini Prompt'),
+        content: SizedBox(
+          width: 720,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              prompt,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: prompt));
+              if (!dialogContext.mounted) return;
+              Navigator.pop(dialogContext);
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Gemini prompt copied.')),
+              );
+            },
+            child: const Text('Copy'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
     );
   }
 
-  void _copyContinuePrompt() {
-    final lastEnd = _proj.durationSec.toStringAsFixed(1);
-    Clipboard.setData(ClipboardData(text: 'Continue the JSON recipe from $lastEnd seconds onward in the exact same JSON format.'));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Continue prompt copied!')),
-    );
-  }
-
-  void _copyBrollListFromJson() {
-    final raw = _aiJsonCtrl.text.trim();
-    if (raw.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Paste Gemini JSON first.')));
-      return;
-    }
-    Clipboard.setData(ClipboardData(text: raw));
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('B-Roll list / JSON copied!')));
-  }
-
-  String _cleanAiJson(String raw) => raw
-      .replaceAll(RegExp(r'```(?:json)?', caseSensitive: false), '')
-      .replaceAll(RegExp(r'(?m)^\s*//\s*PART\s+\d+\s*/\s*\d+\s*$'), '')
-      .replaceAll(RegExp(r'(?m)^\s*//\s*END\s*$'), '')
-      .trim();
+  String _cleanAiJson(String raw) => AiRecipeParser.clean(raw);
 
   List<KeyframePoint> _readAiKeyframes(Object? value) {
     if (value is! List) return [];
@@ -1178,13 +1454,24 @@ Example shape:
     required String trackType,
     required String idPrefix,
     required int index,
+    Set<String>? reservedIds,
   }) {
     final requestedId = item['id'] as String?;
-    final id = requestedId != null &&
+    var id = requestedId != null &&
             requestedId.isNotEmpty &&
-            !_proj.clips.any((clip) => clip.id == requestedId)
+            !_proj.clips.any((clip) => clip.id == requestedId) &&
+            !(reservedIds?.contains(requestedId) ?? false)
         ? requestedId
-        : _nextTimelineId(idPrefix);
+        : '';
+    if (id.isEmpty) {
+      var candidateIndex = 1;
+      do {
+        id = '${idPrefix}_${candidateIndex.toString().padLeft(2, '0')}';
+        candidateIndex++;
+      } while (_proj.clips.any((clip) => clip.id == id) ||
+          (reservedIds?.contains(id) ?? false));
+    }
+    reservedIds?.add(id);
     final start = (item['start'] as num?)?.toDouble() ?? index * 2.0;
     final end = (item['end'] as num?)?.toDouble() ?? start + 2.0;
     if (!start.isFinite || !end.isFinite || start < 0.0 || end <= start) {
@@ -1215,6 +1502,17 @@ Example shape:
       layout: TimelineClip.normalizeLayout(item['layout']),
       transition: (item['transition'] as String?) ?? 'cut',
       transitionId: (item['transitionId'] as String?) ?? '${id}_transition',
+      lutPath: (item['lutPath'] as String?) ?? '',
+      posX: (item['posX'] as num?)?.toDouble() ?? 0.0,
+      posY: (item['posY'] as num?)?.toDouble() ?? 0.0,
+      scale: (item['scale'] as num?)?.toDouble() ?? 1.0,
+      rotation: (item['rotation'] as num?)?.toDouble() ?? 0.0,
+      opacity: (item['opacity'] as num?)?.toDouble() ?? 1.0,
+      brightness: (item['brightness'] as num?)?.toDouble() ?? 0.0,
+      contrast: (item['contrast'] as num?)?.toDouble() ?? 1.0,
+      saturation: (item['saturation'] as num?)?.toDouble() ?? 1.0,
+      warmth: (item['warmth'] as num?)?.toDouble() ?? 0.0,
+      vignette: (item['vignette'] as num?)?.toDouble() ?? 0.0,
       textContent: (item['text'] as String?) ?? (item['textContent'] as String?) ?? '',
       origin: ClipOrigin.ai,
       slotId: slotId,
@@ -1225,7 +1523,11 @@ Example shape:
       lumaMatteHtml: (item['lumaMatteHtml'] as String?) ?? '',
       xfadeName: (item['xfadeName'] as String?) ?? '',
       paramsSchema: Map<String, dynamic>.from((item['paramsSchema'] as Map?) ?? const {}),
-      paramsValues: Map<String, dynamic>.from((item['paramsValues'] as Map?) ?? const {}),
+      paramsValues: {
+        ...Map<String, dynamic>.from((item['paramsValues'] as Map?) ?? const {}),
+        if (item['colorGrading'] is Map)
+          'colorGrading': Map<String, dynamic>.from(item['colorGrading'] as Map),
+      },
       musicMood: (item['musicMood'] as String?) ?? (item['bgm_query'] as String?) ?? '',
       fadeIn: (item['fadeIn'] as num?)?.toDouble() ?? 0.0,
       fadeOut: (item['fadeOut'] as num?)?.toDouble() ?? 0.0,
@@ -1250,38 +1552,51 @@ Example shape:
     );
   }
 
-  void _applyGeminiBlueprint() {
+  void _applyGeminiBlueprint({VoidCallback? onApplied}) {
     final raw = _aiJsonCtrl.text.trim();
-    if (raw.isEmpty) {
+    if (raw.isEmpty && _queuedAiJsonParts.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Paste Gemini JSON recipe first.')));
       return;
     }
     try {
-      final decodedValue = jsonDecode(_cleanAiJson(raw));
-      if (decodedValue is! Map<String, dynamic>) {
-        throw const FormatException('The AI recipe must be a JSON object.');
-      }
-      final decoded = decodedValue;
-      _pushUndo();
+      final decoded = AiRecipeParser.decodeParts([
+        ..._queuedAiJsonParts,
+        if (raw.isNotEmpty) raw,
+      ]);
+      final stagedClips = <TimelineClip>[];
+      final reservedAiIds = _proj.clips.map((clip) => clip.id).toSet();
       final brolls = (decoded['brolls'] as List?) ?? [];
       for (int i = 0; i < brolls.length; i++) {
         final b = Map<String, dynamic>.from(brolls[i] as Map);
-        _proj.clips.add(_clipFromAi(b, trackType: 'broll', idPrefix: 'clip', index: i));
+        stagedClips.add(_clipFromAi(
+          b,
+          trackType: 'broll',
+          idPrefix: 'clip',
+          index: i,
+          reservedIds: reservedAiIds,
+        ));
       }
       final caps = (decoded['captions'] as List?) ?? [];
       for (int i = 0; i < caps.length; i++) {
         final cap = Map<String, dynamic>.from(caps[i] as Map);
-        _proj.clips.add(_clipFromAi(cap, trackType: 'text', idPrefix: 'txt', index: i));
+        stagedClips.add(_clipFromAi(
+          cap,
+          trackType: 'text',
+          idPrefix: 'txt',
+          index: i,
+          reservedIds: reservedAiIds,
+        ));
       }
       final bgmTracks = (decoded['bgmTracks'] as List?) ??
           (decoded['musicTracks'] as List?) ??
           [];
       for (int i = 0; i < bgmTracks.length; i++) {
-        _proj.clips.add(_clipFromAi(
+        stagedClips.add(_clipFromAi(
           Map<String, dynamic>.from(bgmTracks[i] as Map),
           trackType: 'bgm',
           idPrefix: 'bgm',
           index: i,
+          reservedIds: reservedAiIds,
         ));
       }
       final sfxItems = (decoded['sfx'] as List?) ?? [];
@@ -1292,16 +1607,113 @@ Example shape:
       ]) {
         final items = entry.$2;
         for (int i = 0; i < items.length; i++) {
-          _proj.clips.add(_clipFromAi(
+          stagedClips.add(_clipFromAi(
             Map<String, dynamic>.from(items[i] as Map),
             trackType: entry.$1,
             idPrefix: entry.$1,
             index: i,
+            reservedIds: reservedAiIds,
           ));
         }
       }
+      final stagedIds = stagedClips.map((clip) => clip.id).toSet();
+      if (stagedIds.length != stagedClips.length) {
+        throw const FormatException('Every timeline item must have a unique id.');
+      }
+
+      final cutItems = (decoded['cuts'] as List?) ?? [];
+      final keptRanges = cutItems
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
+          .where((item) => item['keep'] != false)
+          .map((item) => (
+                start: (item['start'] as num?)?.toDouble(),
+                end: (item['end'] as num?)?.toDouble(),
+              ))
+          .where((range) =>
+              range.start != null &&
+              range.end != null &&
+              range.start!.isFinite &&
+              range.end!.isFinite &&
+              range.start! >= 0.0 &&
+              range.end! > range.start!)
+          .toList()
+        ..sort((a, b) => a.start!.compareTo(b.start!));
+      final existingVideo = _proj.clips.where((clip) => clip.trackType == 'aroll').toList();
+      final cutReplacements = <TimelineClip>[];
+      if (keptRanges.isNotEmpty && existingVideo.isNotEmpty) {
+        final allocatedCutIds =
+            _proj.clips.map((clip) => clip.id).toSet();
+        for (final clip in existingVideo) {
+          var segmentIndex = 0;
+          for (final range in keptRanges) {
+            final start = math.max(clip.start, range.start!).toDouble();
+            final end = math.min(clip.end, range.end!).toDouble();
+            if (end <= start) continue;
+            var id = clip.id;
+            if (segmentIndex > 0) {
+              var nextIndex = 1;
+              do {
+                id =
+                    '${_timelineIdPrefix(clip.trackType)}_${nextIndex.toString().padLeft(2, '0')}';
+                nextIndex++;
+              } while (allocatedCutIds.contains(id));
+            }
+            allocatedCutIds.add(id);
+            cutReplacements.add(TimelineClip.fromJson({
+              ...clip.toJson(),
+              'id': id,
+              'transitionId': '${id}_transition',
+              'label': segmentIndex == 0 ? clip.label : '${clip.label} (${segmentIndex + 1})',
+              'start': start,
+              'end': end,
+              'inPoint': clip.inPoint + (start - clip.start) * clip.speed,
+            }));
+            segmentIndex++;
+          }
+        }
+        if (cutReplacements.isEmpty) {
+          throw const FormatException('The kept cuts do not overlap any imported A-Roll.');
+        }
+      }
+      final beatMarkers = (decoded['beatMarkers'] as List?)
+              ?.whereType<num>()
+              .map((value) => value.toDouble())
+              .where((value) => value.isFinite && value >= 0.0)
+              .toList() ??
+          const <double>[];
+      final colorGrading = decoded['colorGrading'];
+      if (colorGrading is Map && stagedClips.isNotEmpty) {
+        stagedClips.first.paramsValues = {
+          ...stagedClips.first.paramsValues,
+          'colorGrading': Map<String, dynamic>.from(colorGrading),
+        };
+      }
+
+      _pushUndo();
+      if (cutReplacements.isNotEmpty) {
+        final replacedIds = existingVideo.map((clip) => clip.id).toSet();
+        _proj.clips.removeWhere((clip) => replacedIds.contains(clip.id));
+        _proj.clips.addAll(cutReplacements);
+      }
+      _proj.clips.addAll(stagedClips);
+      if (beatMarkers.isNotEmpty) {
+        final target = _proj.clips
+                .where((clip) => clip.trackType == 'aroll')
+                .firstOrNull ??
+            _proj.clips.firstOrNull;
+        if (target != null) target.beatMarkers = beatMarkers;
+      }
+      _queuedAiJsonParts.clear();
+      _aiJsonCtrl.clear();
+      _selectedClipId = null;
+      _mobileSheet = 'none';
+      _playhead = _clampPlayhead(_playhead);
       setState(() {});
       _saveProject();
+      _syncVideoPlayerToPlayhead();
+      _extractAllThumbnails();
+      _extractAllWaveforms();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -1310,139 +1722,481 @@ Example shape:
           ),
         ),
       );
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Invalid JSON format: $e')),
-      );
+      if (onApplied != null) {
+        onApplied();
+      } else {
+        _showMaterialsWindow();
+      }
+    } on FormatException catch (error) {
+      _reportAiImportFailure(error);
+    } on TypeError catch (error) {
+      _reportAiImportFailure(error);
+    } on RangeError catch (error) {
+      _reportAiImportFailure(error);
+    } on ArgumentError catch (error) {
+      _reportAiImportFailure(error);
     }
   }
 
-  Future<void> _queueAiJsonParts() async {
-    final controller = TextEditingController(
-      text: (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '',
+  void _reportAiImportFailure(Object error) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Invalid JSON format: $error')),
     );
-    final stitched = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) {
-        final parts = <int, String>{};
-        int? partCount;
-        String? error;
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            void queuePart(String raw) {
-              final match = RegExp(
-                r'(?m)^\s*//\s*PART\s+(\d+)\s*/\s*(\d+)\s*$',
-                caseSensitive: false,
-              ).firstMatch(raw);
-              if (match == null) {
-                try {
-                  final value = jsonDecode(_cleanAiJson(raw));
-                  if (value is! Map<String, dynamic>) {
-                    throw const FormatException('Recipe must be a JSON object.');
-                  }
-                  Navigator.pop(dialogContext, raw);
-                } on FormatException catch (exception) {
-                  setDialogState(() => error = exception.message);
-                }
-                return;
-              }
-              final number = int.parse(match.group(1)!);
-              final total = int.parse(match.group(2)!);
-              if (number < 1 || total < 1 || number > total) {
-                setDialogState(() => error = 'Part numbers must be between 1 and the total count.');
-                return;
-              }
-              if (partCount != null && partCount != total) {
-                setDialogState(() => error = 'This part count does not match the queued parts.');
-                return;
-              }
-              final lines = raw.split('\n');
-              final startIndex = lines.indexWhere((line) => line.trim() == match.group(0)!.trim());
-              final content = lines.skip(startIndex + 1).takeWhile(
-                    (line) => !RegExp(r'^\s*//\s*END\s*$', caseSensitive: false).hasMatch(line),
-                  ).join('\n');
-              setDialogState(() {
-                partCount = total;
-                parts[number] = content;
-                error = null;
-                controller.clear();
-              });
-              if (parts.length == partCount) {
-                final complete = List.generate(partCount!, (index) => parts[index + 1]!).join('\n');
-                try {
-                  final decoded = jsonDecode(_cleanAiJson(complete));
-                  if (decoded is! Map<String, dynamic>) {
-                    throw const FormatException('Stitched recipe must be a JSON object.');
-                  }
-                  Navigator.pop(dialogContext, complete);
-                } on FormatException catch (exception) {
-                  setDialogState(() => error = exception.message);
-                }
-              }
-            }
+  }
 
-            return AlertDialog(
-              backgroundColor: const Color(0xFF171A24),
-              title: const Text('Paste Queue • AI JSON Parts'),
-              content: SizedBox(
-                width: 520,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
+  void _queueAiJsonPart() {
+    final current = _aiJsonCtrl.text.trim();
+    if (current.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Paste the current JSON part before adding another.')),
+      );
+      return;
+    }
+    setState(() {
+      _queuedAiJsonParts.add(current);
+      _aiJsonCtrl.clear();
+    });
+  }
+
+  Future<void> _showMaterialsWindow() async {
+    final visuals = _proj.clips
+        .where((clip) => clip.trackType == 'broll' || clip.trackType == 'image')
+        .toList()
+      ..sort((a, b) => a.start.compareTo(b.start));
+    final music = _proj.clips
+        .where((clip) => clip.trackType == 'bgm')
+        .toList()
+      ..sort((a, b) => a.start.compareTo(b.start));
+    final visualNeeds = visuals.where((clip) =>
+        clip.mediaUri.isEmpty || clip.mediaUri.startsWith('ai://')).length;
+    final musicNeeds = music.where((clip) =>
+        clip.mediaUri.isEmpty || clip.mediaUri.startsWith('bgm_query://')).length;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF090B12),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(sheetContext).size.height * 0.84,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 14, 14, 10),
+                child: Row(
                   children: [
-                    Text(
-                      partCount == null
-                          ? 'Paste a JSON recipe or queue parts wrapped with // PART X/N and // END.'
-                          : 'Queued ${parts.length}/$partCount parts.',
-                      style: const TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: controller,
-                      minLines: 5,
-                      maxLines: 12,
-                      onChanged: (_) => setDialogState(() {}),
-                      style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
-                      decoration: const InputDecoration(
-                        hintText: '// PART 1/2\n{ ... }\n// END',
-                        border: OutlineInputBorder(),
+                    const Expanded(
+                      child: Text(
+                        'Upload Needed Materials',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                       ),
                     ),
-                    if (error != null) ...[
-                      const SizedBox(height: 8),
-                      Text(error!, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
-                    ],
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0x2900E5FF),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: const Color(0x7A00E5FF)),
+                      ),
+                      child: Text(
+                        '$visualNeeds visuals · $musicNeeds music',
+                        style: const TextStyle(
+                          color: Color(0xFF7DF3FF),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
-              actions: [
-                TextButton(
-                  onPressed: () async {
-                    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-                    if (text != null) setDialogState(() => controller.text = text);
-                  },
-                  child: const Text('Paste Clipboard'),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                  children: [
+                    const _MaterialsSectionTitle(title: 'BGM SLOTS'),
+                    if (music.isEmpty)
+                      const _MaterialsEmptyState(message: 'No music slots in this recipe.')
+                    else
+                      ...music.map((clip) {
+                        final needsUpload = clip.mediaUri.isEmpty ||
+                            clip.mediaUri.startsWith('bgm_query://');
+                        final name = clip.musicMood.isNotEmpty
+                            ? clip.musicMood
+                            : clip.label;
+                        return _MaterialSlotCard(
+                          title: name,
+                          description:
+                              '${_fmtTime(clip.start)}–${_fmtTime(clip.end)} · auto-cut offset ${clip.inPoint.toStringAsFixed(1)}s · ${clip.mediaUri}',
+                          prompt: name,
+                          status: needsUpload ? 'Upload Needed' : 'Uploaded ✓',
+                          isNeeded: needsUpload,
+                          actions: [
+                            _materialAction(
+                              icon: Icons.copy_rounded,
+                              label: 'Copy Name',
+                              onPressed: () => Clipboard.setData(
+                                ClipboardData(text: name),
+                              ),
+                            ),
+                            _materialAction(
+                              icon: Icons.play_arrow_rounded,
+                              label: 'Preview',
+                              onPressed: () {
+                                Navigator.pop(sheetContext);
+                                _selectClip(clip);
+                                if (!_playing) _togglePlay();
+                              },
+                            ),
+                            _materialAction(
+                              icon: Icons.upload_file_rounded,
+                              label: needsUpload ? 'Upload Music' : 'Replace Music',
+                              onPressed: () {
+                                Navigator.pop(sheetContext);
+                                _selectClip(clip);
+                                _bindSelectedMedia();
+                              },
+                            ),
+                          ],
+                        );
+                      }),
+                    const SizedBox(height: 8),
+                    const _MaterialsSectionTitle(title: 'VISUAL / B-ROLL SLOTS'),
+                    if (visuals.isEmpty)
+                      const _MaterialsEmptyState(message: 'No visual slots in this recipe.')
+                    else
+                      ...visuals.map((clip) {
+                        final needsUpload = clip.mediaUri.isEmpty ||
+                            clip.mediaUri.startsWith('ai://');
+                        final prompt = clip.brollPrompt.isNotEmpty
+                            ? clip.brollPrompt
+                            : clip.label;
+                        return _MaterialSlotCard(
+                          title: clip.slotId.isEmpty ? clip.label : clip.slotId,
+                          description:
+                              '${_fmtTime(clip.start)}–${_fmtTime(clip.end)} · ${clip.layout} · $prompt',
+                          prompt: prompt,
+                          status: needsUpload ? 'Upload Needed' : 'Uploaded ✓',
+                          isNeeded: needsUpload,
+                          actions: [
+                            _materialAction(
+                              icon: Icons.copy_rounded,
+                              label: 'Copy Prompt',
+                              onPressed: () => Clipboard.setData(
+                                ClipboardData(text: prompt),
+                              ),
+                            ),
+                            _materialAction(
+                              icon: Icons.upload_file_rounded,
+                              label: needsUpload ? 'Upload / Bind' : 'Replace',
+                              onPressed: () {
+                                Navigator.pop(sheetContext);
+                                _selectClip(clip);
+                                _bindSelectedMedia();
+                              },
+                            ),
+                          ],
+                        );
+                      }),
+                  ],
                 ),
-                TextButton(
-                  onPressed: () => Navigator.pop(dialogContext),
-                  child: const Text('Cancel'),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+                child: Row(
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final needed = [
+                          ...music
+                              .where((clip) => clip.mediaUri.isEmpty ||
+                                  clip.mediaUri.startsWith('bgm_query://'))
+                              .map((clip) => clip.musicMood.isNotEmpty
+                                  ? clip.musicMood
+                                  : clip.label),
+                          ...visuals
+                              .where((clip) => clip.mediaUri.isEmpty ||
+                                  clip.mediaUri.startsWith('ai://'))
+                              .map((clip) => clip.brollPrompt.isNotEmpty
+                                  ? clip.brollPrompt
+                                  : clip.label),
+                        ];
+                        await Clipboard.setData(
+                          ClipboardData(text: needed.join('\n\n')),
+                        );
+                      },
+                      icon: const Icon(Icons.copy_all_rounded, size: 17),
+                      label: const Text('Copy All Needed'),
+                    ),
+                    const Spacer(),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF00E5FF),
+                        foregroundColor: const Color(0xFF021018),
+                      ),
+                      onPressed: () => Navigator.pop(sheetContext),
+                      child: const Text('Done → Timeline'),
+                    ),
+                  ],
                 ),
-                FilledButton(
-                  onPressed: controller.text.trim().isEmpty
-                      ? null
-                      : () => queuePart(controller.text),
-                  child: const Text('Queue / Import'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _materialAction({
+    required IconData icon,
+    required String label,
+    required VoidCallback onPressed,
+  }) =>
+      TextButton.icon(
+        onPressed: onPressed,
+        icon: Icon(icon, size: 15),
+        label: Text(label, style: const TextStyle(fontSize: 11)),
+      );
+
+  Future<void> _showAiEditSheet({bool focusJson = false}) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF090B12),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(sheetContext).size.height * 0.92,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 14, 8),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'AI Edit',
+                          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Close',
+                        onPressed: () => Navigator.pop(sheetContext),
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                    children: [
+                      const _MaterialsSectionTitle(title: '1 · SCRIPT'),
+                      TextField(
+                        controller: _aiScriptCtrl,
+                        minLines: 3,
+                        maxLines: 6,
+                        style: const TextStyle(fontSize: 13),
+                        decoration: const InputDecoration(
+                          hintText: 'Optional script or dialogue notes',
+                          filled: true,
+                          fillColor: Color(0xFF0E1019),
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      const _MaterialsSectionTitle(title: '2 · VIDEO TYPE PRESET'),
+                      DropdownButtonFormField<String>(
+                        value: _aiVideoType,
+                        decoration: const InputDecoration(
+                          filled: true,
+                          fillColor: Color(0xFF0E1019),
+                          border: OutlineInputBorder(),
+                        ),
+                        items: const [
+                          'Explainer / Educational',
+                          'Real Estate / Office Tour',
+                          'Product Showcase',
+                          'Cinematic Montage',
+                          'Image Slideshow / Photo-to-Video',
+                          'Custom',
+                        ]
+                            .map((value) => DropdownMenuItem(
+                                  value: value,
+                                  child: Text(value),
+                                ))
+                            .toList(),
+                        onChanged: (value) {
+                          if (value == null) return;
+                          setSheetState(() {
+                            _aiVideoType = value;
+                            _proj.aiVideoType = value;
+                          });
+                          _saveProject();
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _aiCustomNoteCtrl,
+                        minLines: 1,
+                        maxLines: 3,
+                        decoration: const InputDecoration(
+                          labelText: 'Custom Note',
+                          hintText: 'Optional creative direction',
+                          filled: true,
+                          fillColor: Color(0xFF0E1019),
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (value) => _proj.aiCustomNote = value,
+                      ),
+                      const SizedBox(height: 14),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF00E5FF),
+                          foregroundColor: const Color(0xFF021018),
+                        ),
+                        onPressed: _copyGeminiMasterPrompt,
+                        icon: const Icon(Icons.subject_rounded),
+                        label: const Text('Prompt'),
+                      ),
+                      const SizedBox(height: 14),
+                      const _MaterialsSectionTitle(title: '4 · DIRECT JSON RECIPE'),
+                      if (_queuedAiJsonParts.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Wrap(
+                            spacing: 6,
+                            children: List.generate(
+                              _queuedAiJsonParts.length,
+                              (index) => Chip(
+                                label: Text('Part ${index + 1} saved'),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                          ),
+                        ),
+                      TextField(
+                        controller: _aiJsonCtrl,
+                        autofocus: focusJson,
+                        minLines: 6,
+                        maxLines: 12,
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                        ),
+                        onChanged: (_) => setSheetState(() {}),
+                        decoration: const InputDecoration(
+                          hintText: '// PART 1/2\n{ ... }\n// END',
+                          filled: true,
+                          fillColor: Color(0xFF0E1019),
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _aiJsonCtrl.text.trim().isEmpty
+                                ? null
+                                : () {
+                                    _queueAiJsonPart();
+                                    setSheetState(() {});
+                                  },
+                            icon: const Icon(Icons.add_rounded, size: 17),
+                            label: Text('+ Part ${_queuedAiJsonParts.length + 2}'),
+                          ),
+                          const Spacer(),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFF00E5FF),
+                              foregroundColor: const Color(0xFF021018),
+                            ),
+                            onPressed: _aiJsonCtrl.text.trim().isEmpty &&
+                                    _queuedAiJsonParts.isEmpty
+                                ? null
+                                : () => _applyGeminiBlueprint(
+                                      onApplied: () {
+                                        Navigator.pop(sheetContext);
+                                        WidgetsBinding.instance
+                                            .addPostFrameCallback(
+                                          (_) => _showMaterialsWindow(),
+                                        );
+                                      },
+                                    ),
+                            child: const Text('Apply'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ],
-            );
-          },
-        );
-      },
+            ),
+          ),
+        ),
+      ),
     );
-    controller.dispose();
-    if (stitched == null) return;
-    _aiJsonCtrl.text = stitched;
-    _applyGeminiBlueprint();
   }
+
+  Future<void> _openStudioTools() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: const Color(0xFF0E1019),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _studioTool('AI Edit', Icons.auto_awesome_rounded, 'ai'),
+              _studioTool('JSON Recipe', Icons.data_object_rounded, 'json'),
+              _studioTool('Materials', Icons.inventory_2_rounded, 'materials'),
+              _studioTool('Media & Audio', Icons.perm_media_rounded, 'audio'),
+              _studioTool('Cues & SFX', Icons.graphic_eq_rounded, 'sfx'),
+              _studioTool('Captions', Icons.subtitles_rounded, 'captions'),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case 'ai':
+        await _showAiEditSheet();
+        return;
+      case 'json':
+        await _showAiEditSheet(focusJson: true);
+        return;
+      case 'materials':
+        await _showMaterialsWindow();
+        return;
+      case 'audio':
+        setState(() => _mobileSheet = 'audio');
+        return;
+      case 'sfx':
+        setState(() {
+          _audioIsSfx = true;
+          _mobileSheet = 'audio';
+        });
+        return;
+      case 'captions':
+        setState(() => _mobileSheet = 'text');
+        return;
+    }
+  }
+
+  Widget _studioTool(String label, IconData icon, String value) => ActionChip(
+        avatar: Icon(icon, size: 17, color: const Color(0xFF00E5FF)),
+        label: Text(label),
+        onPressed: () => Navigator.pop(context, value),
+      );
 
   Future<void> _regenerateSelectedItem() async {
     final selected = _selectedClip;
@@ -1675,7 +2429,7 @@ Feedback: $feedback''';
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: const Color(0xFF021018)),
               onPressed: () async {
                 setState(() {
                   _proj.exportResolution = res;
@@ -1892,7 +2646,7 @@ Feedback: $feedback''';
   }
 
   String _fmtTime(double sec) {
-    final s = sec.clamp(0, 35999).floor();
+    final s = sec.clamp(0.0, 35999.0).toInt();
     final mm = (s ~/ 60).toString().padLeft(2, '0');
     final ss = (s % 60).toString().padLeft(2, '0');
     return '$mm:$ss';
@@ -1932,7 +2686,7 @@ Feedback: $feedback''';
     }
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0D12),
+      backgroundColor: const Color(0xFF04050A),
       appBar: _isDesktop ? _buildDesktopHeader() : _buildMobileHeader(),
       body: SafeArea(
         child: _isDesktop ? _buildDesktopWorkspace() : _buildMobileCapCutLayout(),
@@ -1942,10 +2696,15 @@ Feedback: $feedback''';
 
   PreferredSizeWidget _buildMobileHeader() {
     return AppBar(
-      backgroundColor: const Color(0xFF0B0D12),
+      backgroundColor: const Color(0xFF090B12),
       elevation: 0,
       toolbarHeight: 48,
       titleSpacing: 0,
+      leading: IconButton(
+        tooltip: 'Back',
+        icon: const Icon(Icons.arrow_back_rounded, size: 20),
+        onPressed: () => Navigator.maybePop(context),
+      ),
       title: Row(
         children: [
           Flexible(
@@ -1962,7 +2721,7 @@ Feedback: $feedback''';
             decoration: BoxDecoration(
               color: const Color(0xFF171B26),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF282E40)),
+              border: Border.all(color: const Color(0x29FFFFFF)),
             ),
             child: Text(
               '${_proj.aspectRatio} • ${VideoProject.resLabel(_proj.exportResolution)}',
@@ -1973,24 +2732,37 @@ Feedback: $feedback''';
       ),
       actions: [
         Padding(
-          padding: const EdgeInsets.only(right: 10, top: 8, bottom: 8),
-          child: FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFF6D4AFF),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
-            onPressed: _openExportDialog,
-            child: const Text('Export', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
-          ),
+          padding: const EdgeInsets.only(right: 10, top: 6, bottom: 6),
+          child: _buildExportButton(),
         ),
       ],
     );
   }
 
+  Widget _buildExportButton({bool withIcon = false}) => DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            colors: [Color(0xFF7DF3FF), Color(0xFF00E5FF)],
+          ),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.transparent,
+            foregroundColor: const Color(0xFF021018),
+            shadowColor: Colors.transparent,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          onPressed: _openExportDialog,
+          icon: withIcon ? const Icon(Icons.file_upload_outlined, size: 16) : const SizedBox.shrink(),
+          label: const Text('Export', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
+        ),
+      );
+
   PreferredSizeWidget _buildDesktopHeader() {
     return AppBar(
-      backgroundColor: const Color(0xFF11141C),
+      backgroundColor: const Color(0xFF090B12),
       elevation: 0,
       title: Row(
         children: [
@@ -2038,13 +2810,8 @@ Feedback: $feedback''';
           ),
         ),
         Padding(
-          padding: const EdgeInsets.only(right: 14, top: 8, bottom: 8),
-          child: FilledButton.icon(
-            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
-            onPressed: _openExportDialog,
-            icon: const Icon(Icons.upload, size: 16),
-            label: const Text('Export'),
-          ),
+          padding: const EdgeInsets.only(right: 14, top: 6, bottom: 6),
+          child: _buildExportButton(withIcon: true),
         ),
       ],
     );
@@ -2455,91 +3222,139 @@ Feedback: $feedback''';
   /// Control Bar strictly BELOW preview with Frame Step (-1f / +1f)
   Widget _buildTransportBar() {
     final total = math.max(10.0, _proj.durationSec).toDouble();
-    final sel = _selectedClip;
     return Container(
-      height: 42,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
+      height: 72,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: const BoxDecoration(
-        color: Color(0xFF10131A),
+        color: Color(0xFF090B12),
         border: Border(
-          top: BorderSide(color: Color(0xFF1D2230)),
-          bottom: BorderSide(color: Color(0xFF1D2230)),
+          top: BorderSide(color: Color(0x17FFFFFF)),
+          bottom: BorderSide(color: Color(0x17FFFFFF)),
         ),
       ),
-      child: Row(
+      child: Column(
         children: [
-          Text(
-            '${_fmtTime(_playhead)} / ${_fmtTime(total)}',
-            style: const TextStyle(fontSize: 11, color: Colors.white70, fontFeatures: [FontFeature.tabularFigures()]),
+          Expanded(
+            child: Row(
+              children: [
+                Text(
+                  '${_fmtTime(_playhead)} / ${_fmtTime(total)}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xFF7DF3FF),
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const Spacer(),
+                _transportIcon(
+                  tooltip: 'Zoom out',
+                  icon: Icons.remove_rounded,
+                  onPressed: () => _setTimelineZoom(_pxPerSec / 1.15),
+                ),
+                SizedBox(
+                  width: 35,
+                  child: Text(
+                    '${(_pxPerSec / 7.2).round()}x',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                _transportIcon(
+                  tooltip: 'Zoom in',
+                  icon: Icons.add_rounded,
+                  onPressed: () => _setTimelineZoom(_pxPerSec * 1.15),
+                ),
+                _transportIcon(
+                  tooltip: 'Fullscreen preview',
+                  icon: _fullscreenPreview
+                      ? Icons.fullscreen_exit_rounded
+                      : Icons.fullscreen_rounded,
+                  onPressed: () =>
+                      setState(() => _fullscreenPreview = !_fullscreenPreview),
+                ),
+              ],
+            ),
           ),
-          const Spacer(),
-          IconButton(
-            tooltip: 'Previous Frame (-1f)',
-            icon: const Icon(Icons.skip_previous_rounded, color: Colors.white, size: 20),
-            onPressed: () => _stepFrame(-1),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
-          ),
-          IconButton(
-            tooltip: _playing ? 'Pause' : 'Play',
-            icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white, size: 26),
-            onPressed: _togglePlay,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 34, minHeight: 36),
-          ),
-          IconButton(
-            tooltip: 'Next Frame (+1f)',
-            icon: const Icon(Icons.skip_next_rounded, color: Colors.white, size: 20),
-            onPressed: () => _stepFrame(1),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
-          ),
-          const Spacer(),
-          IconButton(
-            tooltip: 'Undo',
-            icon: Icon(Icons.undo_rounded, size: 19, color: _undoStack.isEmpty ? Colors.white24 : Colors.white),
-            onPressed: _undoStack.isEmpty ? null : _undo,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
-          ),
-          IconButton(
-            tooltip: 'Redo',
-            icon: Icon(Icons.redo_rounded, size: 19, color: _redoStack.isEmpty ? Colors.white24 : Colors.white),
-            onPressed: _redoStack.isEmpty ? null : _redo,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
-          ),
-          IconButton(
-            tooltip: 'Split',
-            icon: const Icon(Icons.content_cut_rounded, size: 18, color: Colors.white70),
-            onPressed: _splitAtPlayhead,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
-          ),
-          IconButton(
-            tooltip: 'Mute Clip',
-            icon: Icon((sel?.muted ?? false) ? Icons.volume_off_rounded : Icons.volume_up_rounded, size: 18, color: Colors.white70),
-            onPressed: sel == null
-                ? null
-                : () {
-                    setState(() => sel.muted = !sel.muted);
-                    _seekVideoPlayer(_playhead);
-                    _saveProject();
-                  },
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
-          ),
-          IconButton(
-            tooltip: 'Fullscreen',
-            icon: Icon(_fullscreenPreview ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, size: 20, color: Colors.white),
-            onPressed: () => setState(() => _fullscreenPreview = !_fullscreenPreview),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
+          Expanded(
+            child: Row(
+              children: [
+                _transportIcon(
+                  tooltip: 'Undo',
+                  icon: Icons.undo_rounded,
+                  onPressed: _undoStack.isEmpty ? null : _undo,
+                  color: _undoStack.isEmpty ? Colors.white24 : Colors.white70,
+                ),
+                _transportIcon(
+                  tooltip: 'Redo',
+                  icon: Icons.redo_rounded,
+                  onPressed: _redoStack.isEmpty ? null : _redo,
+                  color: _redoStack.isEmpty ? Colors.white24 : Colors.white70,
+                ),
+                const Spacer(),
+                _transportIcon(
+                  tooltip: 'Jump to start',
+                  icon: Icons.skip_previous_rounded,
+                  onPressed: () => _seekTimeline(0.0),
+                ),
+                TextButton(
+                  onPressed: () => _stepFrame(-1),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(40, 30),
+                    padding: EdgeInsets.zero,
+                    foregroundColor: Colors.white70,
+                  ),
+                  child: const Text('‹1f', style: TextStyle(fontSize: 12)),
+                ),
+                IconButton(
+                  tooltip: _playing ? 'Pause' : 'Play',
+                  onPressed: _togglePlay,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 38, height: 32),
+                  icon: Icon(
+                    _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    color: const Color(0xFF00E5FF),
+                    size: 27,
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _stepFrame(1),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(40, 30),
+                    padding: EdgeInsets.zero,
+                    foregroundColor: Colors.white70,
+                  ),
+                  child: const Text('1f›', style: TextStyle(fontSize: 12)),
+                ),
+                _transportIcon(
+                  tooltip: 'Jump to end',
+                  icon: Icons.skip_next_rounded,
+                  onPressed: () => _seekTimeline(_proj.durationSec),
+                ),
+                const Spacer(),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
+
+  Widget _transportIcon({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback? onPressed,
+    Color color = Colors.white70,
+  }) =>
+      IconButton(
+        tooltip: tooltip,
+        onPressed: onPressed,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+        icon: Icon(icon, size: 18, color: color),
+      );
 
   // ==================== MOBILE CAPCUT LAYOUT ====================
   Widget _buildMobileCapCutLayout() {
@@ -2560,36 +3375,117 @@ Feedback: $feedback''';
   }
 
   Widget _buildMobileBottomDock() {
-    final items = [
-      ('edit', Icons.content_cut_rounded, 'Edit'),
-      ('audio', Icons.music_note_rounded, 'Audio'),
-      ('text', Icons.text_fields_rounded, 'Text'),
-      ('overlay', Icons.layers_rounded, 'Overlay'),
-      ('effects', Icons.auto_fix_high_rounded, 'Effects'),
-      ('animation', Icons.animation_rounded, 'Animation'),
-      ('transitions', Icons.compare_rounded, 'Transitions'),
-      ('luts', Icons.filter_vintage_rounded, 'Filters/LUT'),
-      ('ratio', Icons.aspect_ratio_rounded, 'Ratio'),
-      ('ai', Icons.auto_awesome_rounded, 'AI Studio'),
-    ];
+    final selected = _selectedClip;
+    final items = selected == null
+        ? [
+            ('ai', Icons.auto_awesome_rounded, 'AI Edit'),
+            ('materials', Icons.inventory_2_rounded, 'Materials'),
+            ('audio', Icons.music_note_rounded, 'Audio'),
+            ('effects', Icons.tune_rounded, 'Adjust'),
+            ('overlay', Icons.layers_rounded, 'Overlay'),
+            ('graphics', Icons.auto_awesome_motion_rounded, 'Graphics'),
+            ('text', Icons.text_fields_rounded, 'Text / SFX'),
+            ('captions', Icons.subtitles_rounded, 'Captions'),
+            ('ratio', Icons.settings_rounded, 'Settings'),
+          ]
+        : [
+            ('inspector', Icons.tune_rounded, 'Position'),
+            ('split', Icons.content_cut_rounded, 'Split'),
+            ('layout', Icons.crop_free_rounded, 'Layout'),
+            ('speed', Icons.speed_rounded, 'Speed'),
+            ('keyframes', Icons.timeline_rounded, 'Keyframe'),
+            ('volume', Icons.volume_up_rounded, 'Volume'),
+            ('transition', Icons.compare_rounded, 'Transition'),
+            ('duplicate', Icons.copy_rounded, 'Duplicate'),
+            ('replace', Icons.swap_horiz_rounded, 'Replace'),
+            ('delete', Icons.delete_outline_rounded, 'Delete'),
+          ];
     return Container(
       height: 58,
       decoration: const BoxDecoration(
-        color: Color(0xFF0E1016),
-        border: Border(top: BorderSide(color: Color(0xFF1F2433))),
+        color: Color(0xFF090B12),
+        border: Border(top: BorderSide(color: Color(0x17FFFFFF))),
       ),
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 6),
-        itemCount: items.length,
+        itemCount: items.length + 1,
         itemBuilder: (_, i) {
-          final (key, icon, label) = items[i];
+          if (i == 0) {
+            if (selected == null) {
+              return SizedBox(
+                width: 68,
+                child: TextButton.icon(
+                  onPressed: _openStudioTools,
+                  icon: const Icon(Icons.grid_view_rounded, size: 18),
+                  label: const Text('Edit', style: TextStyle(fontSize: 10)),
+                ),
+              );
+            }
+            return SizedBox(
+              width: 52,
+              child: IconButton(
+                tooltip: 'Back to main dock',
+                onPressed: _clearClipSelection,
+                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
+              ),
+            );
+          }
+          final (key, icon, label) = items[i - 1];
           final active = _mobileSheet == key;
           return InkWell(
             onTap: () {
-              if (key == 'overlay') {
-                _importMedia('broll');
-                return;
+              if (selected == null) {
+                switch (key) {
+                  case 'ai':
+                    _showAiEditSheet();
+                    return;
+                  case 'materials':
+                    _showMaterialsWindow();
+                    return;
+                  case 'audio':
+                    setState(() => _mobileSheet = 'audio');
+                    return;
+                  case 'effects':
+                    setState(() => _mobileSheet = 'effects');
+                    return;
+                  case 'overlay':
+                    _importMedia('broll');
+                    return;
+                  case 'graphics':
+                    setState(() => _mobileSheet = 'effects');
+                    return;
+                  case 'text':
+                  case 'captions':
+                    setState(() => _mobileSheet = 'text');
+                    return;
+                  case 'ratio':
+                    setState(() => _mobileSheet = 'ratio');
+                    return;
+                }
+              } else {
+                switch (key) {
+                  case 'delete':
+                    _deleteSelectedClip();
+                    return;
+                  case 'split':
+                    _splitAtPlayhead();
+                    return;
+                  case 'duplicate':
+                    _duplicateSelectedClip();
+                    return;
+                  case 'replace':
+                    _bindSelectedMedia();
+                    return;
+                  case 'inspector':
+                  case 'layout':
+                  case 'speed':
+                  case 'keyframes':
+                  case 'volume':
+                  case 'transition':
+                    setState(() => _mobileSheet = 'edit');
+                    return;
+                }
               }
               setState(() => _mobileSheet = active ? 'none' : key);
             },
@@ -2599,7 +3495,7 @@ Feedback: $feedback''';
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(icon, size: 20, color: active ? const Color(0xFFA78BFA) : Colors.white70),
+                  Icon(icon, size: 20, color: active ? const Color(0xFF00E5FF) : Colors.white70),
                   const SizedBox(height: 3),
                   Text(
                     label,
@@ -2607,7 +3503,7 @@ Feedback: $feedback''';
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 10,
-                      color: active ? const Color(0xFFA78BFA) : Colors.white60,
+                      color: active ? const Color(0xFF00E5FF) : Colors.white60,
                       fontWeight: active ? FontWeight.w700 : FontWeight.w500,
                     ),
                   ),
@@ -2625,7 +3521,7 @@ Feedback: $feedback''';
       height: height,
       decoration: const BoxDecoration(
         color: Color(0xFF131620),
-        border: Border(top: BorderSide(color: Color(0xFF282E40))),
+        border: Border(top: BorderSide(color: Color(0x17FFFFFF))),
       ),
       child: Column(
         children: [
@@ -2670,7 +3566,7 @@ Feedback: $feedback''';
       case 'luts':
         return 'Filters, LUTs & Plugins';
       case 'ai':
-        return 'AI Studio • Unified Timeline';
+        return 'AI Edit';
       default:
         return '';
     }
@@ -2680,7 +3576,7 @@ Feedback: $feedback''';
     return Container(
       padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
-        color: const Color(0xFF0B0D12),
+        color: const Color(0xFF04050A),
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: const Color(0xFF2B3142)),
       ),
@@ -2701,7 +3597,7 @@ Feedback: $feedback''';
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
         decoration: BoxDecoration(
-          color: active ? const Color(0xFF6D4AFF) : Colors.transparent,
+          color: active ? const Color(0xFF00E5FF) : Colors.transparent,
           borderRadius: BorderRadius.circular(12),
         ),
         child: Text(
@@ -2793,7 +3689,7 @@ Feedback: $feedback''';
   }
 
   Widget _buildDesktopLeftPanel() {
-    const tabs = ['Media', 'Transitions', 'Animations', 'Audio/SFX', 'Text/Fonts', 'Plugins', 'AI Studio'];
+    const tabs = ['Media', 'Transitions', 'Animations', 'Audio/SFX', 'Text/Fonts', 'Plugins', 'AI Edit'];
     const keys = ['media', 'transitions', 'animation', 'audio', 'text', 'luts', 'ai'];
     return Container(
       color: const Color(0xFF12151E),
@@ -2810,7 +3706,7 @@ Feedback: $feedback''';
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
                     decoration: BoxDecoration(
                       border: Border(
-                        bottom: BorderSide(color: sel ? const Color(0xFF6D4AFF) : Colors.transparent, width: 2),
+                        bottom: BorderSide(color: sel ? const Color(0xFF00E5FF) : Colors.transparent, width: 2),
                       ),
                     ),
                     child: Text(
@@ -2882,7 +3778,7 @@ Feedback: $feedback''';
       case 'effects':
         return _buildLutsPluginsPanel();
       case 'ai':
-        return _buildAiStudioPanel();
+        return _buildAiEditLauncher();
       case 'edit':
       default:
         return _buildEditPanel();
@@ -2997,7 +3893,7 @@ Feedback: $feedback''';
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
         child: Text(
           label,
-          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: active ? const Color(0xFFA78BFA) : Colors.white54),
+          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: active ? const Color(0xFF00E5FF) : Colors.white54),
         ),
       ),
     );
@@ -3071,7 +3967,7 @@ Feedback: $feedback''';
                   onTap: () => _toggleAudioPreview(item),
                   child: CircleAvatar(
                     radius: 15,
-                    backgroundColor: isPlayingThis ? const Color(0xFF6D4AFF) : const Color(0xFF222838),
+                    backgroundColor: isPlayingThis ? const Color(0xFF00E5FF) : const Color(0xFF222838),
                     child: Icon(
                       isPlayingThis ? Icons.stop_rounded : Icons.play_arrow_rounded,
                       color: Colors.white,
@@ -3083,7 +3979,8 @@ Feedback: $feedback''';
                 subtitle: Text('${item.category} • ${item.durationSec}s • Royalty-Free', style: const TextStyle(fontSize: 10, color: Colors.white54)),
                 trailing: FilledButton(
                   style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFF6D4AFF),
+                    backgroundColor: const Color(0xFF00E5FF),
+                    foregroundColor: const Color(0xFF021018),
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
                     minimumSize: const Size(52, 28),
                   ),
@@ -3169,7 +4066,7 @@ Feedback: $feedback''';
                           decoration: BoxDecoration(
                             color: const Color(0xFF1A1E2A),
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: const Color(0xFF282E40)),
+                            border: Border.all(color: const Color(0x29FFFFFF)),
                           ),
                           child: Text(
                             f.name,
@@ -3209,9 +4106,9 @@ Feedback: $feedback''';
                     width: 110,
                     padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0E1118),
+                      color: const Color(0xFF161926),
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: const Color(0xFF282E40)),
+                      border: Border.all(color: const Color(0x29FFFFFF)),
                     ),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -3321,7 +4218,7 @@ Feedback: $feedback''';
         ),
         ..._plugins.map((p) => ListTile(
               dense: true,
-              leading: Icon(p.desktopOnly ? Icons.desktop_windows : Icons.auto_fix_high, size: 18, color: const Color(0xFFA78BFA)),
+              leading: Icon(p.desktopOnly ? Icons.desktop_windows : Icons.auto_fix_high, size: 18, color: const Color(0xFF00E5FF)),
               title: Text(p.name, style: const TextStyle(fontSize: 12)),
               subtitle: Text(p.kind.name, style: const TextStyle(fontSize: 10, color: Colors.white54)),
               trailing: TextButton(
@@ -3338,125 +4235,211 @@ Feedback: $feedback''';
     );
   }
 
-  /// Exact Old-App 2-Step Gemini AI Studio
-  Widget _buildAiStudioPanel() {
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+  /// Opens the shared AI Edit and JSON recipe panel.
+  Widget _buildAiEditLauncher() {
+    return Center(
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        alignment: WrapAlignment.center,
+        children: [
+          FilledButton.icon(
+            onPressed: _showAiEditSheet,
+            icon: const Icon(Icons.auto_awesome_rounded),
+            label: const Text('Open AI Edit'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => _showAiEditSheet(focusJson: true),
+            icon: const Icon(Icons.data_object_rounded),
+            label: const Text('JSON Recipe'),
+          ),
+          OutlinedButton.icon(
+            onPressed: _showMaterialsWindow,
+            icon: const Icon(Icons.inventory_2_rounded),
+            label: const Text('Materials'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _nudgeClipPosition(TimelineClip clip, double dx, double dy) {
+    _pushUndo();
+    setState(() {
+      if (clip.trackType == 'text') {
+        clip.textX = (clip.textX + dx).clamp(0.0, 1.0).toDouble();
+        clip.textY = (clip.textY + dy).clamp(0.0, 1.0).toDouble();
+      } else {
+        clip.posX = (clip.posX + dx).clamp(-1.0, 1.0).toDouble();
+        clip.posY = (clip.posY + dy).clamp(-1.0, 1.0).toDouble();
+      }
+    });
+    _saveProject();
+  }
+
+  Widget _positionNudgeButton(
+    TimelineClip clip,
+    IconData icon,
+    double dx,
+    double dy,
+  ) =>
+      IconButton(
+        tooltip: 'Nudge position',
+        constraints: const BoxConstraints(minWidth: 44, minHeight: 38),
+        onPressed: () => _nudgeClipPosition(clip, dx, dy),
+        icon: Icon(icon, size: 17),
+      );
+
+  Widget _buildPositionControls(TimelineClip clip) {
+    final delta = clip.trackType == 'text' ? 0.01 : 0.02;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('1. Gemini Master Prompt', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFFA78BFA))),
-        const SizedBox(height: 6),
+        const Padding(
+          padding: EdgeInsets.only(top: 8, bottom: 2),
+          child: Text(
+            'Position',
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+          ),
+        ),
         Row(
           children: [
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                value: _aiVideoType,
-                isDense: true,
-                decoration: const InputDecoration(
-                  filled: true,
-                  fillColor: Color(0xFF0E1016),
-                  contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  border: OutlineInputBorder(),
-                ),
-                items: const [
-                  DropdownMenuItem(value: 'Explainer / Educational', child: Text('Explainer / Educational', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Real Estate / Office Tour', child: Text('Real Estate / Office Tour', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Product Showcase', child: Text('Product Showcase', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Cinematic Montage', child: Text('Cinematic Montage', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Image Slideshow / Photo-to-Video', child: Text('Image Slideshow / Photo-to-Video', style: TextStyle(fontSize: 11))),
-                  DropdownMenuItem(value: 'Custom', child: Text('Custom', style: TextStyle(fontSize: 11))),
+            SizedBox(
+              width: 144,
+              child: Column(
+                children: [
+                  _positionNudgeButton(
+                    clip,
+                    Icons.keyboard_arrow_up_rounded,
+                    0.0,
+                    -delta,
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      _positionNudgeButton(
+                        clip,
+                        Icons.keyboard_arrow_left_rounded,
+                        -delta,
+                        0.0,
+                      ),
+                      const SizedBox(
+                        width: 24,
+                        child: Icon(
+                          Icons.adjust_rounded,
+                          size: 12,
+                          color: Colors.white38,
+                        ),
+                      ),
+                      _positionNudgeButton(
+                        clip,
+                        Icons.keyboard_arrow_right_rounded,
+                        delta,
+                        0.0,
+                      ),
+                    ],
+                  ),
+                  _positionNudgeButton(
+                    clip,
+                    Icons.keyboard_arrow_down_rounded,
+                    0.0,
+                    delta,
+                  ),
                 ],
-                onChanged: (value) {
-                  setState(() {
-                    _aiVideoType = value ?? _aiVideoType;
-                    _proj.aiVideoType = _aiVideoType;
-                  });
-                  _saveProject();
-                },
               ),
             ),
-            const SizedBox(width: 8),
-            Row(
-              children: [
-                const Text('B-Roll+Split', style: TextStyle(fontSize: 10, color: Colors.white70)),
-                Switch(value: _aiBrollSplit, onChanged: (v) => setState(() => _aiBrollSplit = v)),
-              ],
-            ),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF), padding: const EdgeInsets.symmetric(horizontal: 10)),
-              onPressed: _copyGeminiMasterPrompt,
-              icon: const Icon(Icons.copy, size: 14),
-              label: const Text('Copy Prompt', style: TextStyle(fontSize: 11)),
+            Expanded(
+              child: Column(
+                children: [
+                  _buildSettingSlider(
+                    'X',
+                    clip.trackType == 'text' ? clip.textX : clip.posX,
+                    clip.trackType == 'text' ? 0.0 : -1.0,
+                    1.0,
+                    (value) {
+                      if (clip.trackType == 'text') {
+                        clip.textX = value;
+                      } else {
+                        clip.posX = value;
+                      }
+                    },
+                    resetValue: clip.trackType == 'text' ? 0.5 : 0.0,
+                  ),
+                  _buildSettingSlider(
+                    'Y',
+                    clip.trackType == 'text' ? clip.textY : clip.posY,
+                    clip.trackType == 'text' ? 0.0 : -1.0,
+                    1.0,
+                    (value) {
+                      if (clip.trackType == 'text') {
+                        clip.textY = value;
+                      } else {
+                        clip.posY = value;
+                      }
+                    },
+                    resetValue: clip.trackType == 'text' ? 0.78 : 0.0,
+                  ),
+                ],
+              ),
             ),
           ],
         ),
-        const SizedBox(height: 6),
-        TextField(
-          controller: _aiScriptCtrl,
-          style: const TextStyle(fontSize: 11),
-          decoration: const InputDecoration(
-            hintText: 'Video Script (optional — corrects AI word spellings)...',
-            isDense: true,
-            filled: true,
-            fillColor: Color(0xFF0E1016),
-            border: OutlineInputBorder(),
+      ],
+    );
+  }
+
+  Widget _buildTimingControls(TimelineClip clip) {
+    final maximum =
+        math.max(_proj.durationSec + 30.0, clip.end + 1.0).toDouble();
+    final endMinimum = clip.start + 0.1;
+    final endMaximum = math.max(maximum, endMinimum + 0.1).toDouble();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(top: 6, bottom: 2),
+          child: Text(
+            'Timing / Shift',
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
           ),
         ),
-        const SizedBox(height: 6),
-        TextField(
-          controller: _aiCustomNoteCtrl,
-          style: const TextStyle(fontSize: 11),
-          decoration: const InputDecoration(
-            hintText: 'Custom note / creative direction (optional)...',
-            isDense: true,
-            filled: true,
-            fillColor: Color(0xFF0E1016),
-            border: OutlineInputBorder(),
-          ),
-          onChanged: (value) {
-            _proj.aiCustomNote = value;
-          },
+        PrecisionSliderRow(
+          label: 'Start',
+          value: clip.start.clamp(0.0, maximum).toDouble(),
+          min: 0.0,
+          max: maximum,
+          step: 0.1,
+          resetValue: 0.0,
+          onChangeStart: (_) => _pushUndo(),
+          onChanged: (value) => _setClipStart(clip, value),
+          onChangeEnd: (_) => _saveProject(),
         ),
-        const SizedBox(height: 10),
-        const Text('2. Gemini JSON Recipe', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF38BDF8))),
-        const SizedBox(height: 6),
-        TextField(
-          controller: _aiJsonCtrl,
-          maxLines: 2,
-          style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
-          decoration: const InputDecoration(
-            hintText: 'Gemini se mila JSON yahan paste karein...',
-            isDense: true,
-            filled: true,
-            fillColor: Color(0xFF0E1016),
-            border: OutlineInputBorder(),
-          ),
+        PrecisionSliderRow(
+          label: 'End',
+          value: clip.end.clamp(endMinimum, endMaximum).toDouble(),
+          min: endMinimum,
+          max: endMaximum,
+          step: 0.1,
+          resetValue: endMinimum,
+          onChangeStart: (_) => _pushUndo(),
+          onChanged: (value) => _setClipEnd(clip, value),
+          onChangeEnd: (_) => _saveProject(),
         ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
+        Row(
           children: [
-            OutlinedButton(onPressed: _copyContinuePrompt, child: const Text('+ Continue', style: TextStyle(fontSize: 11))),
-            OutlinedButton(onPressed: _copyBrollListFromJson, child: const Text('Copy JSON', style: TextStyle(fontSize: 11))),
-            OutlinedButton.icon(
-              onPressed: _queueAiJsonParts,
-              icon: const Icon(Icons.playlist_add, size: 15),
-              label: const Text('Paste Queue', style: TextStyle(fontSize: 11)),
+            TextButton(
+              onPressed: () => _shiftClipTime(clip, -0.1),
+              child: const Text('−0.1s', style: TextStyle(fontSize: 10)),
             ),
-            FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
-              onPressed: _applyGeminiBlueprint,
-              child: const Text('Apply Blueprint', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+            TextButton(
+              onPressed: () => _shiftClipTime(clip, 0.1),
+              child: const Text('+0.1s', style: TextStyle(fontSize: 10)),
             ),
-            OutlinedButton.icon(
-              onPressed: _hotSwapSelectedItem,
-              icon: const Icon(Icons.swap_horiz, size: 15),
-              label: const Text('Hot-swap selected', style: TextStyle(fontSize: 11)),
-            ),
-            OutlinedButton.icon(
-              onPressed: _addBgmMoodSlot,
-              icon: const Icon(Icons.music_note, size: 15),
-              label: const Text('Add BGM mood slot', style: TextStyle(fontSize: 11)),
+            const Spacer(),
+            const Text('Ripple', style: TextStyle(fontSize: 10)),
+            Switch(
+              value: _rippleShift,
+              onChanged: (value) => setState(() => _rippleShift = value),
             ),
           ],
         ),
@@ -3479,6 +4462,30 @@ Feedback: $feedback''';
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       children: [
         if (target.trackType == 'broll') _buildBrollLayoutPicker(target),
+        _buildTimingControls(target),
+        if (target.trackType == 'aroll' ||
+            target.trackType == 'broll' ||
+            target.trackType == 'image' ||
+            target.trackType == 'text')
+          _buildPositionControls(target),
+        if (target.trackType == 'text')
+          TextFormField(
+            key: ValueKey(target.id),
+            initialValue: target.textContent,
+            minLines: 1,
+            maxLines: 4,
+            decoration: const InputDecoration(
+              labelText: 'Text',
+              filled: true,
+              fillColor: Color(0xFF0E1019),
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (value) {
+              target.textContent = value;
+              target.label = value.isEmpty ? 'Text' : value;
+              _saveProject();
+            },
+          ),
         Wrap(
           spacing: 6,
           runSpacing: 4,
@@ -3499,6 +4506,21 @@ Feedback: $feedback''';
                 avatar: const Icon(Icons.library_music, size: 15),
                 label: const Text('Assign / Replace Music', style: TextStyle(fontSize: 11)),
                 onPressed: _bindSelectedMedia,
+              ),
+            if (target.trackType == 'aroll' || target.trackType == 'broll')
+              ActionChip(
+                avatar: const Icon(Icons.swap_horiz_rounded, size: 15),
+                label: Text(
+                  target.trackType == 'aroll' ? 'Convert A→B' : 'Convert B→A',
+                  style: const TextStyle(fontSize: 11),
+                ),
+                onPressed: _convertSelectedTrack,
+              ),
+            if (target.trackType == 'aroll' || target.trackType == 'broll')
+              ActionChip(
+                avatar: const Icon(Icons.audio_file_rounded, size: 15),
+                label: const Text('Extract Audio', style: TextStyle(fontSize: 11)),
+                onPressed: _extractSelectedAudio,
               ),
             if (target.paramsSchema.isNotEmpty)
               ActionChip(
@@ -3558,6 +4580,51 @@ Feedback: $feedback''';
             },
           ),
         ],
+        if (target.trackType == 'aroll' || target.trackType == 'broll')
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Mute original clip audio', style: TextStyle(fontSize: 11)),
+            value: target.muted,
+            onChanged: (value) {
+              _pushUndo();
+              setState(() => target.muted = value);
+              _saveProject();
+            },
+          ),
+        if (target.trackType == 'bgm' ||
+            target.trackType == 'sfx' ||
+            target.trackType == 'aroll' ||
+            target.trackType == 'broll') ...[
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              'Volume Keyframes',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+            ),
+          ),
+          Wrap(
+            spacing: 4,
+            children: [
+              OutlinedButton(
+                onPressed: () => _addVolumeKeyframe(target),
+                child: const Text('+ KF', style: TextStyle(fontSize: 10)),
+              ),
+              OutlinedButton(
+                onPressed: () => _stepVolumeKeyframe(target, -1),
+                child: const Text('‹ Prev', style: TextStyle(fontSize: 10)),
+              ),
+              OutlinedButton(
+                onPressed: () => _stepVolumeKeyframe(target, 1),
+                child: const Text('Next ›', style: TextStyle(fontSize: 10)),
+              ),
+              OutlinedButton(
+                onPressed: () => _deleteVolumeKeyframe(target),
+                child: const Text('Delete KF', style: TextStyle(fontSize: 10)),
+              ),
+            ],
+          ),
+        ],
         if (target.trackType == 'text') ...[
           _buildSettingSlider(
             'Text X',
@@ -3579,6 +4646,7 @@ Feedback: $feedback''';
             0.02,
             0.15,
             (value) => target.fontSizeRatio = value,
+            resetValue: 0.055,
           ),
         ],
         if (target.trackType == 'aroll' ||
@@ -3669,6 +4737,7 @@ Feedback: $feedback''';
               1.0,
               3.0,
               (value) => target.kenBurns!.startScale = value,
+              resetValue: 1.0,
             ),
             _buildSettingSlider(
               'Ken Burns end',
@@ -3676,6 +4745,7 @@ Feedback: $feedback''';
               1.0,
               3.0,
               (value) => target.kenBurns!.endScale = value,
+              resetValue: 1.1,
             ),
           ],
         ],
@@ -3704,55 +4774,35 @@ Feedback: $feedback''';
               },
             ),
             ActionChip(avatar: const Icon(Icons.copy, size: 15), label: const Text('Duplicate', style: TextStyle(fontSize: 11)), onPressed: () {
-              _pushUndo();
-              final dur = target.end - target.start;
-              final duplicateId = _nextTimelineId(_timelineIdPrefix(target.trackType));
-              _proj.clips.add(TimelineClip.fromJson({
-                ...target.toJson(),
-                'id': duplicateId,
-                'transitionId': '${duplicateId}_transition',
-                'label': '${target.label} copy',
-                'start': target.end,
-                'end': target.end + dur,
-              }));
-              setState(() {});
-              _saveProject();
+              _duplicateSelectedClip();
             }),
             ActionChip(avatar: const Icon(Icons.ac_unit, size: 15), label: const Text('Freeze', style: TextStyle(fontSize: 11)), onPressed: _splitAtPlayhead),
-            ActionChip(avatar: const Icon(Icons.delete_outline, size: 15, color: Colors.redAccent), label: const Text('Delete', style: TextStyle(fontSize: 11, color: Colors.redAccent)), onPressed: () {
-              _pushUndo();
-              setState(() {
-                _proj.clips.removeWhere((c) => c.id == target.id);
-                _selectedClipId = _proj.clips.isEmpty ? null : _proj.clips.first.id;
-              });
-              _saveProject();
-            }),
+            ActionChip(avatar: const Icon(Icons.delete_outline, size: 15, color: Color(0xFFFF4D6D)), label: const Text('Delete', style: TextStyle(fontSize: 11, color: Color(0xFFFF4D6D))), onPressed: _deleteSelectedClip),
           ],
         ),
-        Row(
-          children: [
-            Text('Vol ${(target.volume * 100).round()}%', style: const TextStyle(fontSize: 11)),
-            Expanded(
-              child: Slider(
-                value: target.volume.clamp(0.0, 2.0).toDouble(),
-                min: 0.0,
-                max: 2.0,
-                onChanged: (v) => setState(() => target.volume = v),
-                onChangeEnd: (_) => _saveProject(),
-              ),
-            ),
-            Text('Scale ${target.scale.toStringAsFixed(1)}x', style: const TextStyle(fontSize: 11)),
-            Expanded(
-              child: Slider(
-                value: target.scale.clamp(0.2, 3.0).toDouble(),
-                min: 0.2,
-                max: 3.0,
-                onChanged: (v) => setState(() => target.scale = v),
-                onChangeEnd: (_) => _saveProject(),
-              ),
-            ),
-          ],
+        _buildSettingSlider(
+          'Volume (${(target.volume * 100).round()}%)',
+          target.volume.clamp(0.0, 2.0).toDouble(),
+          0.0,
+          2.0,
+          (value) => target.volume = value,
+          resetValue: switch (target.trackType) {
+            'bgm' => 0.45,
+            'sfx' => 0.9,
+            _ => 1.0,
+          },
         ),
+        if (target.trackType == 'aroll' ||
+            target.trackType == 'broll' ||
+            target.trackType == 'image')
+          _buildSettingSlider(
+            'Scale',
+            target.scale.clamp(0.2, 3.0).toDouble(),
+            0.2,
+            3.0,
+            (value) => target.scale = value,
+            resetValue: 1.0,
+          ),
       ],
     );
   }
@@ -3856,7 +4906,7 @@ Feedback: $feedback''';
                               decoration: InputDecoration(
                                 labelText: label,
                                 filled: true,
-                                fillColor: const Color(0xFF0E1016),
+                                fillColor: const Color(0xFF0E1019),
                                 border: OutlineInputBorder(
                                   borderRadius: BorderRadius.circular(8),
                                 ),
@@ -3912,7 +4962,7 @@ Feedback: $feedback''';
                             decoration: InputDecoration(
                               labelText: label,
                               filled: true,
-                              fillColor: const Color(0xFF0E1016),
+                              fillColor: const Color(0xFF0E1019),
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(8),
                               ),
@@ -4056,155 +5106,343 @@ Feedback: $feedback''';
     double value,
     double min,
     double max,
-    ValueChanged<double> update,
-  ) {
-    return Row(
-      children: [
-        SizedBox(
-          width: 76,
-          child: Text(label, style: const TextStyle(fontSize: 10)),
-        ),
-        Expanded(
-          child: Slider(
-            value: value,
-            min: min,
-            max: max,
-            onChanged: (next) => setState(() => update(next)),
-            onChangeEnd: (_) => _saveProject(),
-          ),
-        ),
-        SizedBox(
-          width: 34,
-          child: Text(
-            value.toStringAsFixed(2),
-            textAlign: TextAlign.end,
-            style: const TextStyle(fontSize: 9, color: Colors.white60),
-          ),
-        ),
-      ],
+    ValueChanged<double> update, {
+    double? resetValue,
+  }) {
+    return PrecisionSliderRow(
+      label: label,
+      value: value,
+      min: min,
+      max: max,
+      step: (max - min) / 100,
+      onChangeStart: (_) => _pushUndo(),
+      onChanged: (next) => setState(() => update(next)),
+      onChangeEnd: (_) => _saveProject(),
+      resetValue: resetValue,
     );
   }
 
   // ==================== CAPCUT CENTER-LOCKED FILMSTRIP TIMELINE ====================
   Widget _buildCapCutTimeline() {
-    final totalSec = math.max(20.0, _proj.durationSec + 6.0).toDouble();
-    final adjClips = _proj.clips.where((c) => c.trackType == 'adj').toList();
-    final arollClips = _proj.clips.where((c) => c.trackType == 'aroll').toList();
-    final imageClips = _proj.clips.where((c) => c.trackType == 'image').toList();
-    final brollClips = _proj.clips.where((c) => c.trackType == 'broll').toList();
-    final graphicClips = _proj.clips
-        .where((c) => c.trackType == 'gfx' || c.trackType == 'graphics')
-        .toList();
-    final audioClips = _proj.clips.where((c) => c.trackType == 'bgm' || c.trackType == 'sfx').toList();
-    final textClips = _proj.clips.where((c) => c.trackType == 'text').toList();
-
     return LayoutBuilder(
       builder: (ctx, box) {
-        final halfW = box.maxWidth / 2;
+        const railWidth = 68.0;
+        const rulerHeight = 22.0;
+        const trackHeight = 40.0;
+        final totalSec = math.max(20.0, _proj.durationSec + 6.0).toDouble();
+        final viewportWidth = math.max(0.0, box.maxWidth - railWidth).toDouble();
+        final halfW = viewportWidth / 2;
+        final contentWidth = totalSec * _pxPerSec + viewportWidth;
+        final tracks = <_TimelineTrack>[
+          _TimelineTrack(
+            label: 'VID',
+            lockKey: 'VID',
+            clips: _proj.clips
+                .where((clip) =>
+                    clip.trackType == 'aroll' || clip.trackType == 'image')
+                .toList(),
+            color: const Color(0xFF25344D),
+            isVideo: true,
+          ),
+          _TimelineTrack(
+            label: 'M1',
+            lockKey: 'M1',
+            clips: _proj.clips.where((clip) => clip.trackType == 'broll').toList(),
+            color: const Color(0xFF3A3220),
+            isVideo: true,
+          ),
+          _TimelineTrack(
+            label: 'T1',
+            lockKey: 'T1',
+            clips: _proj.clips
+                .where((clip) =>
+                    clip.trackType == 'text' ||
+                    clip.trackType == 'gfx' ||
+                    clip.trackType == 'graphics')
+                .toList(),
+            color: const Color(0xFF28223D),
+          ),
+          _TimelineTrack(
+            label: 'CAM',
+            lockKey: 'CAM',
+            clips: _proj.clips.where((clip) => clip.trackType == 'adj').toList(),
+            color: const Color(0xFF1C3A31),
+          ),
+          _TimelineTrack(
+            label: 'BGM',
+            lockKey: 'BGM',
+            clips: _proj.clips.where((clip) => clip.trackType == 'bgm').toList(),
+            color: const Color(0xFF084263),
+            isAudio: true,
+          ),
+          _TimelineTrack(
+            label: 'SFX',
+            lockKey: 'SFX',
+            clips: _proj.clips.where((clip) => clip.trackType == 'sfx').toList(),
+            color: const Color(0xFF3A1E2B),
+            isAudio: true,
+          ),
+        ];
         return Container(
-          color: const Color(0xFF0A0C10),
+          color: const Color(0xFF04050A),
           child: Stack(
             children: [
-              SingleChildScrollView(
-                controller: _tlScroll,
-                scrollDirection: Axis.horizontal,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: halfW),
-                  child: SizedBox(
-                    width: totalSec * _pxPerSec + 80,
+              Row(
+                children: [
+                  SizedBox(
+                    width: railWidth,
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // Time Ruler
-                        SizedBox(
-                          height: 20,
-                          child: Row(
-                            children: List.generate((totalSec / 2).ceil(), (i) {
-                              return SizedBox(
-                                width: _pxPerSec * 2,
-                                child: Text(_fmtTime(i * 2.0), style: const TextStyle(fontSize: 9, color: Colors.white54)),
-                              );
-                            }),
-                          ),
-                        ),
-                        Expanded(
-                          child: SingleChildScrollView(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (textClips.isNotEmpty) _buildSlimTrack(textClips, const Color(0xFF7C3AED)),
-                                if (graphicClips.isNotEmpty) _buildSlimTrack(graphicClips, const Color(0xFFDB2777)),
-                                if (adjClips.isNotEmpty) _buildSlimTrack(adjClips, const Color(0xFFD97706)),
-                                _buildMainFilmstripRow(
-                                  [...arollClips, ...imageClips]
-                                    ..sort((a, b) => a.start.compareTo(b.start)),
-                                ),
-                                if (brollClips.isNotEmpty) _buildSlimTrack(brollClips, const Color(0xFF2563EB)),
-                                if (audioClips.isNotEmpty) _buildSlimTrack(audioClips, const Color(0xFF0D9488), isAudio: true),
-                              ],
+                        const SizedBox(
+                          height: rulerHeight,
+                          child: Center(
+                            child: Text(
+                              'TRACK',
+                              style: TextStyle(
+                                color: Colors.white38,
+                                fontSize: 8,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.5,
+                              ),
                             ),
                           ),
                         ),
+                        ...tracks.map((track) => SizedBox(
+                              height: trackHeight,
+                              child: Row(
+                                children: [
+                                  SizedBox(
+                                    width: 25,
+                                    child: Text(
+                                      track.label,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ),
+                                  _trackControl(
+                                    'M',
+                                    active: track.clips.isNotEmpty &&
+                                        track.clips.every((clip) => clip.muted),
+                                    onTap: track.clips.isEmpty
+                                        ? null
+                                        : () => _toggleTrackMute(track),
+                                  ),
+                                  _trackControl(
+                                    'L',
+                                    active: _lockedTracks.contains(track.lockKey),
+                                    onTap: () => setState(() {
+                                      if (!_lockedTracks.remove(track.lockKey)) {
+                                        _lockedTracks.add(track.lockKey);
+                                      }
+                                    }),
+                                  ),
+                                ],
+                              ),
+                            )),
                       ],
                     ),
                   ),
-                ),
+                  Expanded(
+                    child: SingleChildScrollView(
+                        controller: _tlScroll,
+                        scrollDirection: Axis.horizontal,
+                        child: SizedBox(
+                          width: contentWidth,
+                          height: rulerHeight + tracks.length * trackHeight,
+                          child: Stack(
+                            children: [
+                              Positioned.fill(
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: _clearClipSelection,
+                                ),
+                              ),
+                              Positioned(
+                                left: halfW,
+                                top: 0,
+                                height: rulerHeight,
+                                width: totalSec * _pxPerSec,
+                                child: _buildTimeRuler(totalSec),
+                              ),
+                              for (var index = 0; index < tracks.length; index++)
+                                tracks[index].isVideo
+                                    ? _buildMainFilmstripRow(
+                                        tracks[index].clips,
+                                        top: rulerHeight + index * trackHeight,
+                                        leftOffset: halfW,
+                                        contentWidth: contentWidth,
+                                        track: tracks[index],
+                                      )
+                                    : _buildSlimTrack(
+                                        tracks[index].clips,
+                                        tracks[index].color,
+                                        top: rulerHeight + index * trackHeight,
+                                        leftOffset: halfW,
+                                        contentWidth: contentWidth,
+                                        track: tracks[index],
+                                      ),
+                            ],
+                          ),
+                        ),
+                    ),
+                  ),
+                ],
               ),
-              // Center-locked sharp white CapCut playhead needle
               Positioned(
-                left: halfW - 1,
+                left: railWidth + halfW - 1,
                 top: 0,
                 bottom: 0,
                 child: IgnorePointer(
                   child: Column(
                     children: [
                       Container(
-                        width: 8,
-                        height: 8,
-                        decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
+                        width: 0,
+                        height: 0,
+                        decoration: const BoxDecoration(
+                          border: Border(
+                            left: BorderSide(color: Colors.transparent, width: 6),
+                            right: BorderSide(color: Colors.transparent, width: 6),
+                            top: BorderSide(color: Colors.white, width: 8),
+                          ),
+                        ),
                       ),
                       Expanded(child: Container(width: 2, color: Colors.white)),
                     ],
                   ),
                 ),
               ),
-              Positioned(
-                top: 1,
-                right: 4,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: const Color(0xE610131A),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: const Color(0xFF334155)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        tooltip: 'Zoom out',
-                        visualDensity: VisualDensity.compact,
-                        constraints: const BoxConstraints.tightFor(width: 28, height: 20),
-                        padding: EdgeInsets.zero,
-                        onPressed: () => _setTimelineZoom(_pxPerSec / 1.15),
-                        icon: const Icon(Icons.remove, size: 14, color: Colors.white),
-                      ),
-                      IconButton(
-                        tooltip: 'Zoom in',
-                        visualDensity: VisualDensity.compact,
-                        constraints: const BoxConstraints.tightFor(width: 28, height: 20),
-                        padding: EdgeInsets.zero,
-                        onPressed: () => _setTimelineZoom(_pxPerSec * 1.15),
-                        icon: const Icon(Icons.add, size: 14, color: Colors.white),
-                      ),
-                    ],
+              if (_draggingClipId != null)
+                Positioned(
+                  top: 8,
+                  right: 12,
+                  child: AnimatedContainer(
+                    key: _trashDropZoneKey,
+                    duration: const Duration(milliseconds: 120),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: _dragOverTrash
+                          ? const Color(0xFFFF4D6D)
+                          : const Color(0xCCFF4D6D),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.white54),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.delete_outline_rounded, size: 17),
+                        SizedBox(width: 5),
+                        Text(
+                          'Drop to delete',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
             ],
           ),
         );
       },
     );
+  }
+
+  Widget _buildTimeRuler(double totalSec) {
+    final tickSeconds = _pxPerSec >= 60.0 ? 1.0 : 2.0;
+    final tickCount = (totalSec / tickSeconds).floor();
+    return Row(
+      children: List.generate(
+        tickCount,
+        (index) {
+          final time = index * tickSeconds;
+          final overlapsPlayhead =
+              (time - _playhead).abs() <= math.max(0.5, 28.0 / _pxPerSec);
+          return SizedBox(
+            width: tickSeconds * _pxPerSec,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                overlapsPlayhead ? '' : _fmtTime(time),
+                style: const TextStyle(
+                  color: Colors.white54,
+                  fontSize: 9,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _trackControl(
+    String label, {
+    required bool active,
+    required VoidCallback? onTap,
+  }) =>
+      SizedBox(
+        width: 20,
+        child: InkWell(
+          onTap: onTap,
+          child: Center(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: active ? const Color(0xFF00E5FF) : Colors.white38,
+                fontSize: 8,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ),
+      );
+
+  void _toggleTrackMute(_TimelineTrack track) {
+    if (track.clips.isEmpty) return;
+    _pushUndo();
+    final mute = !track.clips.every((clip) => clip.muted);
+    setState(() {
+      for (final clip in track.clips) {
+        clip.muted = mute;
+      }
+    });
+    _saveProject();
+  }
+
+  void _moveClipTo(TimelineClip clip, double requestedStart) {
+    final duration = clip.end - clip.start;
+    var nextStart = math.max(0.0, requestedStart).toDouble();
+    final snapPoints = <double>[
+      _playhead,
+      for (final other in _proj.clips.where((other) => other.id != clip.id))
+        other.start,
+      for (final other in _proj.clips.where((other) => other.id != clip.id))
+        other.end,
+    ];
+    for (final point in snapPoints) {
+      if ((point - nextStart).abs() <= 0.12) {
+        nextStart = point;
+        break;
+      }
+    }
+    setState(() {
+      clip.start = nextStart;
+      clip.end = nextStart + duration;
+      _selectedClipId = clip.id;
+      _playhead = _clampPlayhead(_playhead);
+    });
+  }
+
+  bool _isOverTrash(Offset globalPosition) {
+    final renderObject = _trashDropZoneKey.currentContext?.findRenderObject();
+    if (renderObject is! RenderBox || !renderObject.hasSize) return false;
+    final local = renderObject.globalToLocal(globalPosition);
+    return Rect.fromLTWH(0, 0, renderObject.size.width, renderObject.size.height)
+        .contains(local);
   }
 
   void _trimClip(TimelineClip clip, double deltaSeconds, {required bool trimLeft}) {
@@ -4225,6 +5463,7 @@ Feedback: $feedback''';
       } else {
         clip.end = math.max(clip.start + 0.4, clip.end + deltaSeconds).toDouble();
       }
+      _playhead = _clampPlayhead(_playhead);
     });
   }
 
@@ -4236,6 +5475,9 @@ Feedback: $feedback''';
       bottom: 0.0,
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
+        onHorizontalDragStart: (_) {
+          if (!_lockedTracks.contains(_trackKeyForClip(clip))) _pushUndo();
+        },
         onHorizontalDragUpdate: (details) => _trimClip(
           clip,
           details.delta.dx / _pxPerSec,
@@ -4261,215 +5503,267 @@ Feedback: $feedback''';
     );
   }
 
-  Widget _buildMainFilmstripRow(List<TimelineClip> clips) {
-    return Container(
-      height: 54,
-      margin: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          ...List.generate(clips.length, (i) {
-            final c = clips[i];
-            final sel = c.id == _selectedClipId;
-            final w = math.max(64.0, (c.end - c.start) * _pxPerSec).toDouble();
-            final thumbs = _thumbCache[c.mediaUri] ?? const [];
-            return Row(
-              children: [
-                SizedBox(
-                  width: w,
-                  height: 48,
+  String _trackKeyForClip(TimelineClip clip) => switch (clip.trackType) {
+        'aroll' || 'image' => 'VID',
+        'broll' => 'M1',
+        'text' || 'gfx' || 'graphics' => 'T1',
+        'adj' => 'CAM',
+        'bgm' => 'BGM',
+        'sfx' => 'SFX',
+        _ => 'VID',
+      };
+
+  Widget _buildMainFilmstripRow(
+    List<TimelineClip> clips, {
+    required double top,
+    required double leftOffset,
+    required double contentWidth,
+    required _TimelineTrack track,
+  }) =>
+      _buildTimelineTrack(
+        clips,
+        top: top,
+        leftOffset: leftOffset,
+        contentWidth: contentWidth,
+        track: track,
+        isVideo: true,
+      );
+
+  Widget _buildSlimTrack(
+    List<TimelineClip> clips,
+    Color color, {
+    required double top,
+    required double leftOffset,
+    required double contentWidth,
+    required _TimelineTrack track,
+  }) =>
+      _buildTimelineTrack(
+        clips,
+        top: top,
+        leftOffset: leftOffset,
+        contentWidth: contentWidth,
+        track: track,
+        isVideo: false,
+        color: color,
+      );
+
+  Widget _buildTimelineTrack(
+    List<TimelineClip> clips, {
+    required double top,
+    required double leftOffset,
+    required double contentWidth,
+    required _TimelineTrack track,
+    required bool isVideo,
+    Color color = const Color(0xFF25344D),
+  }) =>
+      Positioned(
+        left: 0,
+        top: top,
+        width: contentWidth,
+        height: 40,
+        child: DecoratedBox(
+          decoration: const BoxDecoration(
+            border: Border(bottom: BorderSide(color: Color(0x17FFFFFF))),
+          ),
+          child: Stack(
+            clipBehavior: Clip.hardEdge,
+            children: clips.map((clip) {
+              final width = math.max(
+                1.0,
+                (clip.end - clip.start) * _pxPerSec,
+              ).toDouble();
+              final selected = clip.id == _selectedClipId;
+              final thumbs = _thumbCache[clip.mediaUri] ?? const <String>[];
+              final locked = _lockedTracks.contains(track.lockKey);
+              return Positioned(
+                left: leftOffset + clip.start * _pxPerSec,
+                top: 3,
+                width: width,
+                height: 34,
+                child: GestureDetector(
+                  onTap: () => _selectClip(clip),
+                  onLongPressStart: locked
+                      ? null
+                      : (_) {
+                          if (_playing) _pausePlayback();
+                          _pushUndo();
+                          _dragOriginalStart = clip.start;
+                          setState(() {
+                            _selectedClipId = clip.id;
+                            _playhead = _clampPlayhead(clip.start);
+                            _draggingClipId = clip.id;
+                          });
+                          _scrollTimelineTo(_playhead);
+                        },
+                  onLongPressMoveUpdate: locked
+                      ? null
+                      : (details) {
+                          final overTrash = _isOverTrash(details.globalPosition);
+                          if (overTrash != _dragOverTrash) {
+                            setState(() => _dragOverTrash = overTrash);
+                          }
+                          if (!overTrash && _dragOriginalStart != null) {
+                            _moveClipTo(
+                              clip,
+                              _dragOriginalStart! +
+                                  details.offsetFromOrigin.dx / _pxPerSec,
+                            );
+                          }
+                        },
+                  onLongPressEnd: locked
+                      ? null
+                      : (_) {
+                          final dropDelete = _dragOverTrash;
+                          setState(() {
+                            _draggingClipId = null;
+                            _dragOriginalStart = null;
+                            _dragOverTrash = false;
+                            if (dropDelete) {
+                              _proj.clips.removeWhere(
+                                (item) => item.id == clip.id,
+                              );
+                              _selectedClipId = null;
+                              _mobileSheet = 'none';
+                            }
+                          });
+                          _saveProject();
+                          _syncVideoPlayerToPlayhead();
+                        },
                   child: Stack(
+                    fit: StackFit.expand,
                     children: [
-                      GestureDetector(
-                        onTap: () => setState(() {
-                          _selectedClipId = c.id;
-                          _applyToAdjLayer = false;
-                        }),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: Container(
-                            width: w,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF1D2436),
-                              border: Border.all(color: sel ? Colors.white : const Color(0xFF334155), width: sel ? 2 : 1),
-                              borderRadius: BorderRadius.circular(8),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: color.withValues(
+                              alpha: track.isAudio ? 0.62 : 0.82,
                             ),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                if (c.trackType == 'image' &&
-                                    File(c.mediaUri).existsSync())
-                                  Image.file(
-                                    File(c.mediaUri),
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, __, ___) =>
-                                        const ColoredBox(color: Color(0xFF1F2638)),
-                                  )
-                                else if (thumbs.isNotEmpty)
-                                  Row(
-                                    children: List.generate(
-                                        (w / 48).ceil().clamp(1, 16).toInt(), (ti) {
-                                      final path = thumbs[ti % thumbs.length];
-                                      return Expanded(
-                                        child: Image.file(
-                                          File(path),
-                                          height: 48,
-                                          fit: BoxFit.cover,
-                                          errorBuilder: (_, __, ___) => Container(color: const Color(0xFF1F2638)),
-                                        ),
-                                      );
-                                    }),
-                                  )
-                                else
-                                  Center(
-                                    child: Text(
-                                      c.label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
-                                    ),
-                                  ),
-                                if (_waveformCache[c.mediaUri] case final samples?)
-                                  Positioned.fill(
-                                    child: IgnorePointer(
-                                      child: RepaintBoundary(
-                                        child: CustomPaint(
-                                          painter: _WaveformPainter(
-                                            samples,
-                                            Colors.white.withValues(alpha: 0.72),
-                                          ),
-                                        ),
+                            border: Border.all(
+                              color: selected
+                                  ? const Color(0xFF00E5FF)
+                                  : color.withValues(alpha: 0.95),
+                              width: selected ? 2 : 1,
+                            ),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              if (isVideo &&
+                                  clip.trackType == 'image' &&
+                                  File(clip.mediaUri).existsSync())
+                                Image.file(
+                                  File(clip.mediaUri),
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) =>
+                                      ColoredBox(color: color),
+                                )
+                              else if (isVideo && thumbs.isNotEmpty)
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: List.generate(
+                                    (width / 48).ceil().clamp(1, 64).toInt(),
+                                    (index) => SizedBox(
+                                      width: 48,
+                                      height: 34,
+                                      child: Image.file(
+                                        File(thumbs[
+                                            index % thumbs.length]),
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, __, ___) =>
+                                            ColoredBox(color: color),
                                       ),
                                     ),
                                   ),
-                              ],
-                            ),
+                                ),
+                              if (_waveformCache[clip.mediaUri]
+                                  case final samples?)
+                                Positioned(
+                                  left: 0,
+                                  right: 0,
+                                  bottom: 0,
+                                  height: 10,
+                                  child: IgnorePointer(
+                                    child: CustomPaint(
+                                      painter: _WaveformPainter(
+                                        samples,
+                                        Colors.white.withValues(alpha: 0.42),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                  ),
+                                  child: Text(
+                                    clip.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w700,
+                                      shadows: [
+                                        Shadow(
+                                          color: Colors.black87,
+                                          blurRadius: 3,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (_waveformErrors[clip.mediaUri]
+                                  case final error?)
+                                Align(
+                                  alignment: Alignment.topRight,
+                                  child: Tooltip(
+                                    message: error,
+                                    child: const Icon(
+                                      Icons.warning_amber_rounded,
+                                      size: 11,
+                                      color: Colors.amber,
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ),
-                      if (sel) ...[
-                        _trimHandle(c, 48, trimLeft: true),
-                        _trimHandle(c, 48, trimLeft: false),
+                      if (selected && !locked) ...[
+                        _trimHandle(clip, 34, trimLeft: true),
+                        _trimHandle(clip, 34, trimLeft: false),
                       ],
                     ],
                   ),
                 ),
-                if (i < clips.length - 1)
-                  InkWell(
-                    onTap: () {
-                      setState(() {
-                        _selectedClipId = clips[i + 1].id;
-                        if (!_isDesktop) _mobileSheet = 'transitions';
-                      });
-                    },
-                    child: Container(
-                      width: 22,
-                      height: 22,
-                      margin: const EdgeInsets.symmetric(horizontal: 2),
-                      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(5)),
-                      child: const Icon(Icons.compare_arrows, size: 14, color: Colors.black),
-                    ),
-                  ),
-              ],
-            );
-          }),
-          const SizedBox(width: 8),
-          InkWell(
-            onTap: () => _importMedia('aroll'),
-            child: Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8)),
-              child: const Icon(Icons.add, color: Colors.black, size: 20),
-            ),
+              );
+            }).toList(),
           ),
-        ],
-      ),
-    );
-  }
+        ),
+      );
+}
 
-  Widget _buildSlimTrack(List<TimelineClip> clips, Color color, {bool isAudio = false}) {
-    return Container(
-      height: 30,
-      margin: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: clips.map((c) {
-          final sel = c.id == _selectedClipId;
-          final w = math.max(52.0, (c.end - c.start) * _pxPerSec).toDouble();
-          return SizedBox(
-            width: w + 4.0,
-            height: 26,
-            child: Stack(
-              children: [
-                GestureDetector(
-                  onTap: () => setState(() {
-                    _selectedClipId = c.id;
-                    if (c.trackType == 'adj') _applyToAdjLayer = true;
-                  }),
-                  child: Container(
-                    width: w,
-                    height: 26,
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    decoration: BoxDecoration(
-                      color: color.withOpacity(0.32),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: sel ? Colors.white : color, width: sel ? 1.8 : 1),
-                    ),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        if (_waveformCache[c.mediaUri] case final samples?)
-                          IgnorePointer(
-                            child: RepaintBoundary(
-                              child: CustomPaint(
-                                painter: _WaveformPainter(
-                                  samples,
-                                  Colors.white.withValues(alpha: isAudio ? 0.78 : 0.58),
-                                ),
-                              ),
-                            ),
-                          ),
-                        Row(
-                          children: [
-                            if (isAudio) const Icon(Icons.graphic_eq, size: 12, color: Colors.white70),
-                            if (isAudio) const SizedBox(width: 4),
-                            Expanded(
-                              child: Text(
-                                c.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.w600),
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (_waveformErrors[c.mediaUri] case final error?)
-                          Align(
-                            alignment: Alignment.topRight,
-                            child: Tooltip(
-                              message: error,
-                              child: const Icon(
-                                Icons.warning_amber_rounded,
-                                size: 10,
-                                color: Colors.amber,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (sel) ...[
-                  _trimHandle(c, 26, trimLeft: true),
-                  _trimHandle(c, 26, trimLeft: false),
-                ],
-              ],
-            ),
-          );
-        }).toList(),
-      ),
-    );
-  }
+class _TimelineTrack {
+  final String label;
+  final String lockKey;
+  final List<TimelineClip> clips;
+  final Color color;
+  final bool isVideo;
+  final bool isAudio;
+
+  const _TimelineTrack({
+    required this.label,
+    required this.lockKey,
+    required this.clips,
+    required this.color,
+    this.isVideo = false,
+    this.isAudio = false,
+  });
 }
 
 class _VignettePainter extends CustomPainter {
@@ -4543,4 +5837,240 @@ class _WaveformPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
       !identical(samples, oldDelegate.samples) || color != oldDelegate.color;
+}
+
+class _MaterialsSectionTitle extends StatelessWidget {
+  final String title;
+
+  const _MaterialsSectionTitle({required this.title});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(2, 8, 2, 6),
+        child: Text(
+          title,
+          style: const TextStyle(
+            color: Color(0xFF7DF3FF),
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.8,
+          ),
+        ),
+      );
+}
+
+class _MaterialsEmptyState extends StatelessWidget {
+  final String message;
+
+  const _MaterialsEmptyState({required this.message});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 8, 4, 14),
+        child: Text(
+          message,
+          style: const TextStyle(color: Colors.white54, fontSize: 12),
+        ),
+      );
+}
+
+class _MaterialSlotCard extends StatelessWidget {
+  final String title;
+  final String description;
+  final String prompt;
+  final String status;
+  final bool isNeeded;
+  final List<Widget> actions;
+
+  const _MaterialSlotCard({
+    required this.title,
+    required this.description,
+    required this.prompt,
+    required this.status,
+    required this.isNeeded,
+    required this.actions,
+  });
+
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(11),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0E1019),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0x29FFFFFF)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: isNeeded
+                        ? const Color(0x29FF4D6D)
+                        : const Color(0x292DD4BF),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    status,
+                    style: TextStyle(
+                      color: isNeeded
+                          ? const Color(0xFFFF7890)
+                          : const Color(0xFF2DD4BF),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              description,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white60, fontSize: 11),
+            ),
+            if (prompt.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                prompt,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white54, fontSize: 10),
+              ),
+            ],
+            const SizedBox(height: 4),
+            Wrap(spacing: 2, runSpacing: 0, children: actions),
+          ],
+        ),
+      );
+}
+
+class PrecisionSliderRow extends StatelessWidget {
+      final String label;
+      final double value;
+      final double min;
+      final double max;
+      final double step;
+      final double? resetValue;
+      final ValueChanged<double>? onChangeStart;
+      final ValueChanged<double> onChanged;
+      final ValueChanged<double>? onChangeEnd;
+
+      const PrecisionSliderRow({
+        super.key,
+        required this.label,
+        required this.value,
+        required this.min,
+        required this.max,
+        required this.step,
+        required this.onChanged,
+        this.onChangeStart,
+        this.resetValue,
+        this.onChangeEnd,
+      });
+
+      double _clamp(double next) => next.clamp(min, max).toDouble();
+
+      void _setAndCommit(double next) {
+        final bounded = _clamp(next);
+        onChangeStart?.call(bounded);
+        onChanged(bounded);
+        onChangeEnd?.call(bounded);
+      }
+
+      @override
+      Widget build(BuildContext context) {
+        final boundedValue = _clamp(value);
+        final reset = _clamp(
+          resetValue ?? (min <= 0.0 && max >= 0.0 ? 0.0 : min),
+        );
+        return Row(
+          children: [
+            SizedBox(
+              width: 76,
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 10),
+              ),
+            ),
+            SizedBox(
+              width: 28,
+              height: 28,
+              child: IconButton(
+                tooltip: 'Decrease $label',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                onPressed: boundedValue <= min
+                    ? null
+                    : () => _setAndCommit(boundedValue - step),
+                icon: const Icon(Icons.remove_rounded, size: 15),
+              ),
+            ),
+            Expanded(
+              child: Slider(
+                activeColor: const Color(0xFF00E5FF),
+                value: boundedValue,
+                min: min,
+                max: max,
+                onChangeStart: onChangeStart,
+                onChanged: onChanged,
+                onChangeEnd: onChangeEnd,
+              ),
+            ),
+            SizedBox(
+              width: 28,
+              height: 28,
+              child: IconButton(
+                tooltip: 'Increase $label',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                onPressed: boundedValue >= max
+                    ? null
+                    : () => _setAndCommit(boundedValue + step),
+                icon: const Icon(Icons.add_rounded, size: 15),
+              ),
+            ),
+            Container(
+              width: 42,
+              margin: const EdgeInsets.symmetric(horizontal: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0x2900E5FF),
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                boundedValue.toStringAsFixed(2),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Color(0xFF7DF3FF),
+                  fontSize: 9,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: boundedValue == reset ? null : () => _setAndCommit(reset),
+              style: TextButton.styleFrom(
+                minimumSize: const Size(44, 30),
+                padding: EdgeInsets.zero,
+              ),
+              child: const Text('Reset', style: TextStyle(fontSize: 9)),
+            ),
+          ],
+        );
+      }
 }

@@ -49,7 +49,7 @@ class _LiveTransitionCardState extends State<LiveTransitionCard> with SingleTick
           color: const Color(0xFF1A1E2A),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: widget.selected ? const Color(0xFF7C5CFF) : const Color(0xFF282E40),
+            color: widget.selected ? const Color(0xFF00E5FF) : const Color(0x29FFFFFF),
             width: widget.selected ? 1.8 : 1,
           ),
         ),
@@ -86,8 +86,8 @@ class _LiveTransitionCardState extends State<LiveTransitionCard> with SingleTick
                                   decoration: BoxDecoration(
                                     gradient: LinearGradient(
                                       colors: [
-                                        const Color(0xFF6D4AFF).withOpacity(0.85),
-                                        const Color(0xFF00D2FF).withOpacity(0.85),
+                                        const Color(0xFF00E5FF).withOpacity(0.85),
+                                        const Color(0xFF7DF3FF).withOpacity(0.85),
                                       ],
                                     ),
                                   ),
@@ -163,7 +163,7 @@ class _LiveClipAnimCardState extends State<LiveClipAnimCard> with SingleTickerPr
           color: const Color(0xFF1A1E2A),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: widget.selected ? const Color(0xFF7C5CFF) : const Color(0xFF282E40),
+            color: widget.selected ? const Color(0xFF00E5FF) : const Color(0x29FFFFFF),
             width: widget.selected ? 1.8 : 1,
           ),
         ),
@@ -173,7 +173,7 @@ class _LiveClipAnimCardState extends State<LiveClipAnimCard> with SingleTickerPr
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(7),
                 child: Container(
-                  color: const Color(0xFF0E1118),
+                  color: const Color(0xFF161926),
                   child: AnimatedBuilder(
                     animation: _ctrl,
                     builder: (_, __) {
@@ -209,7 +209,7 @@ class _LiveClipAnimCardState extends State<LiveClipAnimCard> with SingleTickerPr
                                   height: 30,
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(5),
-                                    gradient: const LinearGradient(colors: [Color(0xFF7C5CFF), Color(0xFF38BDF8)]),
+                                    gradient: const LinearGradient(colors: [Color(0xFF00E5FF), Color(0xFF7DF3FF)]),
                                   ),
                                   child: const Icon(Icons.person, size: 18, color: Colors.white),
                                 ),
@@ -282,7 +282,7 @@ class _LiveTextAnimCardState extends State<LiveTextAnimCard> with SingleTickerPr
           color: const Color(0xFF1A1E2A),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: widget.selected ? const Color(0xFF7C5CFF) : const Color(0xFF282E40),
+            color: widget.selected ? const Color(0xFF00E5FF) : const Color(0x29FFFFFF),
             width: widget.selected ? 1.8 : 1,
           ),
         ),
@@ -291,7 +291,7 @@ class _LiveTextAnimCardState extends State<LiveTextAnimCard> with SingleTickerPr
             Expanded(
               child: Container(
                 width: double.infinity,
-                decoration: BoxDecoration(color: const Color(0xFF0E1118), borderRadius: BorderRadius.circular(6)),
+                decoration: BoxDecoration(color: const Color(0xFF161926), borderRadius: BorderRadius.circular(6)),
                 child: AnimatedBuilder(
                   animation: _ctrl,
                   builder: (_, __) {

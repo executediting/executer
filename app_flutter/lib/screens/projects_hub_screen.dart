@@ -201,7 +201,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                   child: const Text('Later'),
                 ),
                 FilledButton(
-                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF6D4AFF)),
+                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: const Color(0xFF021018)),
                   onPressed: downloading
                       ? null
                       : () async {
@@ -310,7 +310,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                   controller: nameCtrl,
                   decoration: InputDecoration(
                     filled: true,
-                    fillColor: const Color(0xFF0E1016),
+                    fillColor: const Color(0xFF0E1019),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(12),
                       borderSide: const BorderSide(color: Color(0xFF282D3D)),
@@ -355,16 +355,16 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                         decoration: BoxDecoration(
-                          color: sel ? const Color(0xFF28224A) : const Color(0xFF0E1016),
+                          color: sel ? const Color(0x2900E5FF) : const Color(0xFF0E1019),
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
-                            color: sel ? const Color(0xFF7C5CFF) : const Color(0xFF262B3A),
+                            color: sel ? const Color(0xFF00E5FF) : const Color(0x29FFFFFF),
                             width: sel ? 1.8 : 1,
                           ),
                         ),
                         child: Row(
                           children: [
-                            Icon(icon, color: sel ? const Color(0xFFA78BFA) : Colors.white60, size: 22),
+                            Icon(icon, color: sel ? const Color(0xFF00E5FF) : Colors.white60, size: 22),
                             const SizedBox(width: 10),
                             Expanded(
                               child: Column(
@@ -388,7 +388,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                                 ],
                               ),
                             ),
-                            if (sel) const Icon(Icons.check_circle, size: 16, color: Color(0xFFA78BFA)),
+                            if (sel) const Icon(Icons.check_circle, size: 16, color: Color(0xFF00E5FF)),
                           ],
                         ),
                       ),
@@ -401,7 +401,8 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                   height: 48,
                   child: FilledButton.icon(
                     style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF6D4AFF),
+                      backgroundColor: const Color(0xFF00E5FF),
+                      foregroundColor: const Color(0xFF021018),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     ),
                     icon: const Icon(Icons.video_call_rounded),
@@ -541,7 +542,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
         elevation: 0,
         title: const Row(
           children: [
-            Icon(Icons.movie_filter_rounded, color: Color(0xFF7C5CFF)),
+            Icon(Icons.movie_filter_rounded, color: Color(0xFF00E5FF)),
             SizedBox(width: 10),
             Text('Executer Pro', style: TextStyle(fontWeight: FontWeight.w700)),
           ],
@@ -581,7 +582,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                           color: const Color(0xFF1A1E2B),
                           borderRadius: BorderRadius.circular(22),
                         ),
-                        child: const Icon(Icons.add_to_photos_rounded, size: 38, color: Color(0xFF7C5CFF)),
+                        child: const Icon(Icons.add_to_photos_rounded, size: 38, color: Color(0xFF00E5FF)),
                       ),
                       const SizedBox(height: 16),
                       const Text('Create your first project', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
@@ -594,7 +595,8 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                       const SizedBox(height: 20),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFF6D4AFF),
+                          backgroundColor: const Color(0xFF00E5FF),
+                          foregroundColor: const Color(0xFF021018),
                           padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
                         ),
                         onPressed: _showNewProjectModal,
@@ -632,7 +634,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                               child: Container(
                                 width: double.infinity,
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFF0B0D12),
+                                  color: const Color(0xFF04050A),
                                   borderRadius: BorderRadius.circular(10),
                                 ),
                                 child: Stack(
@@ -661,7 +663,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
                                         ),
                                         child: Text(
                                           VideoProject.resLabel(p.exportResolution),
-                                          style: const TextStyle(fontSize: 10, color: Color(0xFFA78BFA), fontWeight: FontWeight.w700),
+                                          style: const TextStyle(fontSize: 10, color: Color(0xFF00E5FF), fontWeight: FontWeight.w700),
                                         ),
                                       ),
                                     ),
@@ -699,7 +701,8 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       floatingActionButton: _projects.isEmpty
           ? null
           : FloatingActionButton.extended(
-              backgroundColor: const Color(0xFF6D4AFF),
+              backgroundColor: const Color(0xFF00E5FF),
+              foregroundColor: const Color(0xFF021018),
               onPressed: _showNewProjectModal,
               icon: const Icon(Icons.add),
               label: const Text('New Project', style: TextStyle(fontWeight: FontWeight.w700)),
