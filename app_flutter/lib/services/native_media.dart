@@ -33,18 +33,35 @@ class NativeMedia {
     return await _ch.invokeMethod<int>('getAppVersionCode') ?? 0;
   }
 
+  static Future<String> copyMediaToCache(String path) async {
+    if (!Platform.isAndroid) return path;
+    final cachedPath = await _ch.invokeMethod<String>(
+      'copyMediaToCache',
+      {'path': path},
+    );
+    if (cachedPath == null || cachedPath.isEmpty) {
+      throw PlatformException(
+        code: 'MEDIA_COPY_NO_PATH',
+        message: 'Android could not copy the selected media into app storage.',
+      );
+    }
+    return cachedPath;
+  }
+
   static Future<double> getMediaDurationSec(String path) async {
     if (!Platform.isAndroid) return 0.0;
-    try {
-      final duration = await _ch.invokeMethod<num>(
-        'getMediaDurationSec',
-        {'path': path},
+    final duration = await _ch.invokeMethod<num>(
+      'getMediaDurationSec',
+      {'path': path},
+    );
+    final seconds = duration?.toDouble();
+    if (seconds == null || !seconds.isFinite || seconds <= 0.0) {
+      throw PlatformException(
+        code: 'INVALID_MEDIA_DURATION',
+        message: 'Android could not detect a valid media duration.',
       );
-      final seconds = duration?.toDouble() ?? 0.0;
-      return seconds.isFinite && seconds > 0.0 ? seconds : 0.0;
-    } on Exception {
-      return 0.0;
     }
+    return seconds;
   }
 
   static Future<void> downloadAndInstallApk(String url) async {
@@ -59,16 +76,18 @@ class NativeMedia {
     int count = 8,
   }) async {
     if (!Platform.isAndroid) return const [];
-    try {
-      final res = await _ch.invokeMethod<List<dynamic>>('extractThumbnails', {
-        'videoPath': videoPath,
-        'outDir': outDir,
-        'count': count,
-      });
-      return res?.map((e) => e.toString()).toList() ?? const [];
-    } catch (_) {
-      return const [];
+    final res = await _ch.invokeMethod<List<dynamic>>('extractThumbnails', {
+      'videoPath': videoPath,
+      'outDir': outDir,
+      'count': count,
+    });
+    if (res == null) {
+      throw PlatformException(
+        code: 'INVALID_THUMBNAILS',
+        message: 'Android returned no thumbnail results.',
+      );
     }
+    return res.map((e) => e.toString()).toList();
   }
 
   static Future<List<double>> extractAudioWaveform({

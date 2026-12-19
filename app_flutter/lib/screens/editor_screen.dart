@@ -49,6 +49,9 @@ class _EditorScreenState extends State<EditorScreen> {
   bool _playing = false;
   Timer? _playTimer;
   bool _fullscreenPreview = false;
+  bool _isImportingMedia = false;
+  bool _showSafeZoneGuides = false;
+  bool _showBeforeAfter = false;
 
   String? _selectedClipId;
   bool _applyToAdjLayer = false;
@@ -69,6 +72,7 @@ class _EditorScreenState extends State<EditorScreen> {
   final ScrollController _tlScroll = ScrollController();
   final GlobalKey _trashDropZoneKey = GlobalKey();
   bool _syncingScroll = false;
+  bool _isProgrammaticScroll = false;
   String? _draggingClipId;
   double? _dragOriginalStart;
   bool _dragOverTrash = false;
@@ -77,6 +81,7 @@ class _EditorScreenState extends State<EditorScreen> {
   // Bottom dock active sheet on Phone
   String _mobileSheet = 'none';
   int _desktopLeftTab = 0;
+  String _inspectorGroup = 'Edit';
 
   // Undo / Redo stacks
   final List<List<Map<String, dynamic>>> _undoStack = [];
@@ -171,22 +176,26 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _onTimelineScroll() {
-    if (_syncingScroll) return;
+    if (_syncingScroll || _isProgrammaticScroll) return;
     if (_playing) _pausePlayback();
-    final t = _clampPlayhead(_tlScroll.offset / _pxPerSec);
+    final rawTime = _tlScroll.offset / _pxPerSec;
+    final t = _clampPlayhead(rawTime);
     if ((t - _playhead).abs() > 0.01) {
       setState(() => _playhead = t);
       _syncVideoPlayerToPlayhead();
-      if (_selectedClip != null) _scrollTimelineTo(t);
+    }
+    if ((rawTime - t).abs() > 0.001) {
+      _scrollTimelineTo(t);
     }
   }
 
   double _clampPlayhead(double value) {
     final total = math.max(0.0, _proj.durationSec).toDouble();
+    final boundedValue = value.isFinite ? value : 0.0;
     final selected = _selectedClip;
     final minTime = selected?.start.clamp(0.0, total).toDouble() ?? 0.0;
     final maxTime = selected?.end.clamp(minTime, total).toDouble() ?? total;
-    return value.clamp(minTime, maxTime).toDouble();
+    return boundedValue.clamp(minTime, maxTime).toDouble();
   }
 
   void _seekTimeline(double value) {
@@ -204,8 +213,15 @@ class _EditorScreenState extends State<EditorScreen> {
         (_clampPlayhead(t) * _pxPerSec)
             .clamp(0.0, _tlScroll.position.maxScrollExtent)
             .toDouble();
-    _tlScroll.jumpTo(target);
-    _syncingScroll = false;
+    _isProgrammaticScroll = true;
+    try {
+      if ((_tlScroll.offset - target).abs() > 0.01) {
+        _tlScroll.jumpTo(target);
+      }
+    } finally {
+      _isProgrammaticScroll = false;
+      _syncingScroll = false;
+    }
   }
 
   Future<void> _extractAllThumbnails() async {
@@ -218,11 +234,22 @@ class _EditorScreenState extends State<EditorScreen> {
           c.mediaUri.isNotEmpty &&
           !c.mediaUri.startsWith('ai://') &&
           !_thumbCache.containsKey(c.mediaUri)) {
-        final frames = await NativeMedia.extractThumbnails(
-          videoPath: c.mediaUri,
-          outDir: thumbDir,
-          count: 32,
-        );
+        List<String> frames;
+        try {
+          frames = await NativeMedia.extractThumbnails(
+            videoPath: c.mediaUri,
+            outDir: thumbDir,
+            count: 32,
+          );
+        } on Exception catch (error) {
+          debugPrint('Unable to extract thumbnails for ${c.mediaUri}: $error');
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Could not generate clip thumbnails: $error')),
+            );
+          }
+          continue;
+        }
         if (frames.isNotEmpty && mounted) {
           setState(() => _thumbCache[c.mediaUri] = frames);
         }
@@ -253,9 +280,9 @@ class _EditorScreenState extends State<EditorScreen> {
           samples: 256,
         );
         if (mounted) setState(() => _waveformCache[path] = samples);
-      } on PlatformException catch (error) {
+      } on Exception catch (error) {
         if (mounted) {
-          setState(() => _waveformErrors[path] = error.message ?? error.code);
+          setState(() => _waveformErrors[path] = '$error');
         }
         debugPrint('Unable to extract audio waveform for $path: $error');
       }
@@ -496,7 +523,8 @@ class _EditorScreenState extends State<EditorScreen> {
     if (_playing) {
       _pausePlayback();
     } else {
-      final total = math.max(10.0, _proj.durationSec).toDouble();
+      final total = math.max(0.0, _proj.durationSec).toDouble();
+      if (total <= 0.0) return;
       final ctrl = _vp;
       var controllerSynced = false;
       if (Platform.isAndroid && ctrl != null && ctrl.value.isInitialized) {
@@ -517,13 +545,20 @@ class _EditorScreenState extends State<EditorScreen> {
       if (!controllerSynced) {
         _playTimer = Timer.periodic(const Duration(milliseconds: 33), (_) {
           if (!mounted) return;
+          final next = _clampPlayhead(_playhead + 0.033);
+          final selected = _selectedClip;
+          final reachedClipEnd = selected != null && next >= selected.end;
           setState(() {
-            _playhead += 0.033;
-            if (_playhead >= total) {
+            _playhead = next;
+            if (next >= total && selected == null) {
               _playhead = 0.0;
               _seekVideoPlayer(0.0);
             }
           });
+          if (reachedClipEnd) {
+            _pausePlayback();
+            return;
+          }
           _scrollTimelineTo(_playhead);
           _syncVideoPlayerToPlayhead();
           _syncBrollVideoControllers();
@@ -666,6 +701,7 @@ class _EditorScreenState extends State<EditorScreen> {
     Widget child,
     TimelineClip clip,
   ) {
+    if (_showBeforeAfter) return child;
     return _applyGradePreview(clip, child);
   }
 
@@ -674,6 +710,7 @@ class _EditorScreenState extends State<EditorScreen> {
     Widget child, {
     double effectOpacity = 1.0,
   }) {
+    if (_showBeforeAfter) return child;
     final vignette = clip.vignette.clamp(0.0, 1.0).toDouble() *
         effectOpacity.clamp(0.0, 1.0).toDouble();
     return Stack(
@@ -840,10 +877,20 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _selectClip(TimelineClip clip) {
+    final current = _playhead.clamp(0.0, _proj.durationSec).toDouble();
+    final nextPlayhead = current < clip.start || current > clip.end
+        ? clip.start
+        : current;
     setState(() {
       _selectedClipId = clip.id;
-      _playhead = clip.start.clamp(0.0, _proj.durationSec).toDouble();
+      _playhead = nextPlayhead.clamp(0.0, _proj.durationSec).toDouble();
       _applyToAdjLayer = clip.trackType == 'adj';
+      _inspectorGroup = switch (clip.trackType) {
+        'text' => 'Style',
+        'bgm' => 'Audio',
+        'sfx' => 'Edit',
+        _ => 'Edit',
+      };
     });
     _scrollTimelineTo(_playhead);
     _syncVideoPlayerToPlayhead();
@@ -853,6 +900,7 @@ class _EditorScreenState extends State<EditorScreen> {
     setState(() {
       _selectedClipId = null;
       _mobileSheet = 'none';
+      _playhead = _playhead.clamp(0.0, math.max(0.0, _proj.durationSec)).toDouble();
     });
   }
 
@@ -1110,9 +1158,10 @@ class _EditorScreenState extends State<EditorScreen> {
       };
 
   Future<void> _importMedia(String trackType) async {
+    if (_isImportingMedia) return;
     final isAudio = trackType == 'bgm' || trackType == 'sfx';
     final result = await FilePicker.platform.pickFiles(
-      type: isAudio ? FileType.audio : FileType.any,
+      type: isAudio ? FileType.audio : FileType.media,
       allowMultiple: true,
     );
     if (result == null || result.files.isEmpty) return;
@@ -1121,7 +1170,10 @@ class _EditorScreenState extends State<EditorScreen> {
       if (path == null) return false;
       return isAudio
           ? true
-          : MediaLoader.isImagePath(path) || MediaLoader.isVideoPath(path);
+          : MediaLoader.isImagePath(file.name) ||
+              MediaLoader.isVideoPath(file.name) ||
+              MediaLoader.isImagePath(path) ||
+              MediaLoader.isVideoPath(path);
     }).toList();
     if (files.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1130,55 +1182,149 @@ class _EditorScreenState extends State<EditorScreen> {
       return;
     }
 
-    _pushUndo();
+    setState(() => _isImportingMedia = true);
     var nextCursor = _playhead;
-    String? importError;
-    for (final file in files) {
-      final path = file.path!;
-      final isImage = MediaLoader.isImagePath(path);
-      try {
-        final media = await MediaLoader.load(
-          path,
-          projectId: _proj.id,
-          isImage: isImage,
-          onLog: (message) => debugPrint('FFmpeg: $message'),
-        );
-        final itemType = isImage && trackType != 'broll' ? 'image' : trackType;
-        final duration = media.durationSec;
-        final start = isAudio && trackType == 'bgm' ? _playhead : nextCursor;
-        final clip = TimelineClip(
-          id: _nextTimelineId(_timelineIdPrefix(itemType)),
-          trackType: itemType,
-          mediaUri: path,
-          label: file.name,
-          start: start,
-          end: start + duration,
-          layout: trackType == 'broll' ? 'pip' : 'fullscreen',
-          paramsValues: media.splitParts.isEmpty
-              ? {}
-              : {'splitParts': media.splitParts},
-        );
-        _proj.clips.add(clip);
-        _selectedClipId = clip.id;
-        if (media.aspectRatio != null &&
-            (_proj.clips.length == 1 || _proj.aspectRatio.isEmpty)) {
-          _proj.aspectRatio = media.aspectRatio!;
+    final pendingClips = <TimelineClip>[];
+    final preparedControllers = <String, VideoPlayerController>{};
+    final errors = <String>[];
+    String? importedAspectRatio;
+
+    try {
+      for (final file in files) {
+        final pickedPath = file.path!;
+        try {
+          final path = await MediaLoader.preparePickedMedia(pickedPath);
+          final isImage = MediaLoader.isImagePath(path);
+          final media = await MediaLoader.load(
+            path,
+            projectId: _proj.id,
+            isImage: isImage,
+            onLog: (message) => debugPrint('FFmpeg: $message'),
+          );
+          final itemType = isImage && trackType != 'broll' ? 'image' : trackType;
+          final duration = media.durationSec;
+          final start = isAudio && trackType == 'bgm' ? _playhead : nextCursor;
+          var index = 1;
+          String id;
+          do {
+            id = '${_timelineIdPrefix(itemType)}_${index.toString().padLeft(2, '0')}';
+            index++;
+          } while (_proj.clips.any((clip) => clip.id == id) ||
+              pendingClips.any((clip) => clip.id == id));
+          final clip = TimelineClip(
+            id: id,
+            trackType: itemType,
+            mediaUri: path,
+            label: file.name,
+            start: start,
+            end: start + duration,
+            layout: trackType == 'broll' ? 'pip' : 'fullscreen',
+            paramsValues: media.splitParts.isEmpty
+                ? {}
+                : {'splitParts': media.splitParts},
+          );
+
+          if (!isImage && !isAudio && Platform.isAndroid) {
+            final controller = VideoPlayerController.file(
+              File(path),
+              videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+            );
+            try {
+              await controller.initialize();
+              if (!controller.value.isInitialized ||
+                  controller.value.duration <= Duration.zero) {
+                throw StateError('The selected video could not be initialized.');
+              }
+              preparedControllers[clip.id] = controller;
+            } catch (_) {
+              await controller.dispose();
+              rethrow;
+            }
+          }
+
+          pendingClips.add(clip);
+          importedAspectRatio ??= media.aspectRatio;
+          if (!(isAudio && trackType == 'bgm')) nextCursor = clip.end;
+        } on Exception catch (error) {
+          errors.add('${file.name}: $error');
+          debugPrint('Unable to import ${file.name}: $error');
         }
-        if (!(isAudio && trackType == 'bgm')) nextCursor = clip.end;
-      } on Exception catch (error) {
-        importError = '$error';
-        debugPrint('Unable to import ${file.name}: $error');
       }
-    }
-    setState(() {});
-    await _saveProject();
-    _syncVideoPlayerToPlayhead();
-    _extractAllThumbnails();
-    _extractAllWaveforms();
-    if (importError != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Some media could not be imported: $importError')),
-      );
+
+      if (pendingClips.isNotEmpty && mounted) {
+        final selected = pendingClips.last;
+        final shouldUseImportedAspect =
+            _proj.clips.isEmpty || _proj.aspectRatio.isEmpty;
+        final current = _playhead.clamp(0.0, _proj.durationSec).toDouble();
+        final nextPlayhead =
+            current < selected.start || current > selected.end
+                ? selected.start
+                : current;
+        final keepController = preparedControllers[selected.id];
+        if (keepController != null && selected.trackType == 'aroll') {
+          final previous = _vp;
+          previous?.removeListener(_onVideoPlayerValueChanged);
+          _vp = keepController;
+          _vpMediaPath = selected.mediaUri;
+          _vpPlaybackSpeed = selected.speed;
+          if (previous != null && !identical(previous, keepController)) {
+            unawaited(previous.dispose());
+          }
+        }
+        for (final clip in pendingClips) {
+          final controller = preparedControllers[clip.id];
+          if (controller != null && clip.trackType == 'broll') {
+            _brollControllers[clip.id] = controller;
+            _brollPlaybackSpeeds[clip.id] = 1.0;
+          }
+        }
+        _pushUndo();
+        setState(() {
+          _proj.clips.addAll(pendingClips);
+          _selectedClipId = selected.id;
+          _inspectorGroup = selected.trackType == 'bgm' ? 'Audio' : 'Edit';
+          _playhead = nextPlayhead.clamp(0.0, _proj.durationSec).toDouble();
+          if (importedAspectRatio != null && shouldUseImportedAspect) {
+            _proj.aspectRatio = importedAspectRatio!;
+          }
+        });
+        if (keepController != null && selected.trackType == 'aroll') {
+          keepController.addListener(_onVideoPlayerValueChanged);
+        }
+        _scrollTimelineTo(_playhead);
+        await _saveProject();
+        await _syncVideoPlayerToPlayhead();
+        unawaited(_extractAllThumbnails());
+        unawaited(_extractAllWaveforms());
+      }
+
+      if (errors.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              pendingClips.isEmpty
+                  ? 'Could not import media: ${errors.join(' • ')}'
+                  : 'Some media could not be imported: ${errors.join(' • ')}',
+            ),
+          ),
+        );
+      }
+    } on Exception catch (error) {
+      debugPrint('Unable to complete media import: $error');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not complete media import: $error')),
+        );
+      }
+    } finally {
+      for (final controller in preparedControllers.values) {
+        final retained = identical(controller, _vp) ||
+            _brollControllers.values.any(
+              (cachedController) => identical(cachedController, controller),
+            );
+        if (!retained) await controller.dispose();
+      }
+      if (mounted) setState(() => _isImportingMedia = false);
     }
   }
 
@@ -2042,6 +2188,13 @@ Split JSON into approximately 200-line parts without breaking JSON content. Put 
                           _saveProject();
                         },
                       ),
+        if ((target.trackType == 'aroll' || target.trackType == 'broll') &&
+                        group == 'Audio')
+                      OutlinedButton.icon(
+                        onPressed: _extractSelectedAudio,
+                        icon: const Icon(Icons.audio_file_rounded, size: 15),
+                        label: const Text('Extract Audio', style: TextStyle(fontSize: 11)),
+                      ),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _aiCustomNoteCtrl,
@@ -2276,54 +2429,122 @@ Feedback: $feedback''';
   }
 
   Future<void> _bindSelectedMedia() async {
+    if (_isImportingMedia) return;
     final selected = _selectedClip;
     if (selected == null) return;
-    final isMusic = selected.trackType == 'bgm';
+    final isAudio = selected.trackType == 'bgm' || selected.trackType == 'sfx';
     final result = await FilePicker.platform.pickFiles(
-      type: isMusic ? FileType.audio : FileType.any,
+      type: isAudio ? FileType.audio : FileType.media,
       allowMultiple: false,
     );
     final path = result?.files.firstOrNull?.path;
     if (path == null) return;
-    if (isMusic && !MediaLoader.isAudioPath(path)) {
+    final pickedName = result!.files.first.name;
+    if (isAudio &&
+        !MediaLoader.isAudioPath(pickedName) &&
+        !MediaLoader.isAudioPath(path)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Choose a supported local audio file.')),
       );
       return;
     }
-    if (!isMusic && !MediaLoader.isImagePath(path) && !MediaLoader.isVideoPath(path)) {
+    final isImagePick =
+        MediaLoader.isImagePath(pickedName) || MediaLoader.isImagePath(path);
+    final isVideoPick =
+        MediaLoader.isVideoPath(pickedName) || MediaLoader.isVideoPath(path);
+    if (!isAudio && !isImagePick && !isVideoPick) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Choose a supported video or image for this B-Roll slot.')),
       );
       return;
     }
+    setState(() => _isImportingMedia = true);
+    VideoPlayerController? preparedController;
+    var controllerCommitted = false;
     try {
+      final localPath = await MediaLoader.preparePickedMedia(path);
+      final isImage = MediaLoader.isImagePath(localPath);
       final media = await MediaLoader.load(
-        path,
+        localPath,
         projectId: _proj.id,
-        isImage: MediaLoader.isImagePath(path),
+        isImage: isImage,
         onLog: (message) => debugPrint('FFmpeg: $message'),
       );
+      if (!isAudio && !isImage && Platform.isAndroid) {
+        preparedController = VideoPlayerController.file(
+          File(localPath),
+          videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+        );
+        await preparedController.initialize();
+        if (!preparedController.value.isInitialized ||
+            preparedController.value.duration <= Duration.zero) {
+          throw StateError('The selected video could not be initialized.');
+        }
+      }
+
+      final replacementType = isAudio
+          ? selected.trackType
+          : isImage
+              ? (selected.trackType == 'aroll' ? 'image' : selected.trackType)
+              : (selected.trackType == 'image' ? 'aroll' : selected.trackType);
+      final updated = replacementType == selected.trackType
+          ? selected
+          : TimelineClip.fromJson({
+              ...selected.toJson(),
+              'trackType': replacementType,
+            });
+      final oldBroll = _brollControllers.remove(selected.id);
+      _brollPlaybackSpeeds.remove(selected.id);
+      if (updated.trackType == 'aroll' && preparedController != null) {
+        final old = _vp;
+        old?.removeListener(_onVideoPlayerValueChanged);
+        _vp = preparedController;
+        _vpMediaPath = localPath;
+        _vpPlaybackSpeed = updated.speed;
+        if (old != null && !identical(old, preparedController)) {
+          unawaited(old.dispose());
+        }
+      } else if (oldBroll != null) {
+        await oldBroll.dispose();
+      }
+      if (updated.trackType == 'broll' && preparedController != null) {
+        _brollControllers[updated.id] = preparedController;
+        _brollPlaybackSpeeds[updated.id] = 1.0;
+      }
+      if (updated.trackType == 'aroll' && preparedController != null) {
+        preparedController.addListener(_onVideoPlayerValueChanged);
+      }
       _pushUndo();
       setState(() {
-        selected.mediaUri = path;
-        selected.label = path.split(Platform.pathSeparator).last;
+        updated.mediaUri = localPath;
+        updated.label = pickedName;
         if (media.splitParts.isNotEmpty) {
-          selected.paramsValues['splitParts'] = media.splitParts;
+          updated.paramsValues['splitParts'] = media.splitParts;
         }
+        final index = _proj.clips.indexWhere((clip) => clip.id == selected.id);
+        if (index >= 0) _proj.clips[index] = updated;
       });
+      controllerCommitted = true;
       await _saveProject();
-      _extractAllThumbnails();
-      _extractAllWaveforms();
+      await _syncVideoPlayerToPlayhead();
+      unawaited(_extractAllThumbnails());
+      unawaited(_extractAllWaveforms());
     } on Exception catch (error) {
+      if (!controllerCommitted) await preparedController?.dispose();
+      debugPrint('Unable to replace media for ${selected.id}: $error');
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not bind media: $error')),
       );
+    } finally {
+      if (mounted) setState(() => _isImportingMedia = false);
     }
   }
 
   Future<void> _importPluginFile() async {
-    final res = await FilePicker.platform.pickFiles();
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['cube', 'fs', 'json', 'srt', 'ofx', 'vst3'],
+    );
     if (res == null || res.files.isEmpty || res.files.first.path == null) return;
     final p = res.files.first;
     final ext = (p.extension ?? '').toLowerCase();
@@ -2690,7 +2911,57 @@ Feedback: $feedback''';
       backgroundColor: const Color(0xFF04050A),
       appBar: _isDesktop ? _buildDesktopHeader() : _buildMobileHeader(),
       body: SafeArea(
-        child: _isDesktop ? _buildDesktopWorkspace() : _buildMobileCapCutLayout(),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: _isDesktop
+                  ? _buildDesktopWorkspace()
+                  : _buildMobileCapCutLayout(),
+            ),
+            if (_isImportingMedia)
+              Positioned(
+                top: 8,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: IgnorePointer(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xF0121620),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: const Color(0x6600E5FF)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Color(0xFF00E5FF),
+                            ),
+                          ),
+                          SizedBox(width: 8),
+                          Text(
+                            'Preparing media…',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -3176,6 +3447,16 @@ Feedback: $feedback''';
                           ),
                         ),
                       ),
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          painter: _PreviewGuidePainter(
+                            showSafeZones: _showSafeZoneGuides,
+                            portrait: _aspectValue(_proj.aspectRatio) < 0.8,
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
                 );
               },
@@ -3247,6 +3528,35 @@ Feedback: $feedback''';
                   ),
                 ),
                 const Spacer(),
+                SizedBox(
+                  height: 28,
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _showSafeZoneGuides
+                          ? const Color(0xFF7DF3FF)
+                          : Colors.white70,
+                      side: BorderSide(
+                        color: _showSafeZoneGuides
+                            ? const Color(0xFF00E5FF)
+                            : const Color(0x332DD4BF),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(54, 28),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                      textStyle: const TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    onPressed: () => setState(
+                      () => _showSafeZoneGuides = !_showSafeZoneGuides,
+                    ),
+                    icon: const Icon(Icons.grid_on_rounded, size: 13),
+                    label: const Text('Safe'),
+                  ),
+                ),
                 _transportIcon(
                   tooltip: 'Zoom out',
                   icon: Icons.remove_rounded,
@@ -3349,12 +3659,21 @@ Feedback: $feedback''';
     required VoidCallback? onPressed,
     Color color = Colors.white70,
   }) =>
-      IconButton(
-        tooltip: tooltip,
-        onPressed: onPressed,
-        padding: EdgeInsets.zero,
-        constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-        icon: Icon(icon, size: 18, color: color),
+      Container(
+        width: 32,
+        height: 32,
+        margin: const EdgeInsets.symmetric(horizontal: 1),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(color: const Color(0x332DD4BF)),
+        ),
+        child: IconButton(
+          tooltip: tooltip,
+          onPressed: onPressed,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+          icon: Icon(icon, size: 18, color: color),
+        ),
       );
 
   // ==================== MOBILE CAPCUT LAYOUT ====================
@@ -3362,8 +3681,7 @@ Feedback: $feedback''';
     final sheetOpen = _mobileSheet != 'none';
     final compactSheet = _mobileSheet == 'animation' ||
         _mobileSheet == 'transitions' ||
-        _mobileSheet == 'ratio' ||
-        _mobileSheet == 'edit';
+        _mobileSheet == 'ratio';
     return Column(
       children: [
         Expanded(flex: sheetOpen ? 36 : 46, child: _buildPreviewCanvas()),
@@ -3390,15 +3708,23 @@ Feedback: $feedback''';
             ('ratio', Icons.settings_rounded, 'Settings'),
           ]
         : [
-            ('inspector', Icons.tune_rounded, 'Position'),
+            if (selected.trackType == 'text') ...[
+              ('Style', Icons.text_fields_rounded, 'Style'),
+              ('Layout', Icons.crop_free_rounded, 'Layout'),
+              ('Animate', Icons.auto_awesome_motion_rounded, 'Animate'),
+            ] else if (selected.trackType == 'bgm') ...[
+              ('Audio', Icons.graphic_eq_rounded, 'Audio'),
+              ('Keyframe', Icons.timeline_rounded, 'Keyframe'),
+            ] else if (selected.trackType == 'sfx') ...[
+              ('edit', Icons.graphic_eq_rounded, 'SFX'),
+            ] else ...[
+              ('Edit', Icons.tune_rounded, 'Edit'),
+              ('Transform', Icons.crop_free_rounded, 'Transform'),
+              ('Color', Icons.color_lens_rounded, 'Color'),
+              ('Animate', Icons.auto_awesome_motion_rounded, 'Animate'),
+              ('Audio', Icons.volume_up_rounded, 'Audio'),
+            ],
             ('split', Icons.content_cut_rounded, 'Split'),
-            ('layout', Icons.crop_free_rounded, 'Layout'),
-            ('speed', Icons.speed_rounded, 'Speed'),
-            ('keyframes', Icons.timeline_rounded, 'Keyframe'),
-            ('volume', Icons.volume_up_rounded, 'Volume'),
-            ('transition', Icons.compare_rounded, 'Transition'),
-            ('duplicate', Icons.copy_rounded, 'Duplicate'),
-            ('replace', Icons.swap_horiz_rounded, 'Replace'),
             ('delete', Icons.delete_outline_rounded, 'Delete'),
           ];
     return Container(
@@ -3433,7 +3759,7 @@ Feedback: $feedback''';
             );
           }
           final (key, icon, label) = items[i - 1];
-          final active = _mobileSheet == key;
+          final active = _mobileSheet == key || _inspectorGroup == key;
           return InkWell(
             onTap: () {
               if (selected == null) {
@@ -3472,18 +3798,20 @@ Feedback: $feedback''';
                   case 'split':
                     _splitAtPlayhead();
                     return;
-                  case 'duplicate':
-                    _duplicateSelectedClip();
+                  case 'Style':
+                  case 'Layout':
+                  case 'Edit':
+                  case 'Transform':
+                  case 'Color':
+                  case 'Animate':
+                  case 'Audio':
+                  case 'Keyframe':
+                    setState(() {
+                      _inspectorGroup = key;
+                      _mobileSheet = 'edit';
+                    });
                     return;
-                  case 'replace':
-                    _bindSelectedMedia();
-                    return;
-                  case 'inspector':
-                  case 'layout':
-                  case 'speed':
-                  case 'keyframes':
-                  case 'volume':
-                  case 'transition':
+                  case 'edit':
                     setState(() => _mobileSheet = 'edit');
                     return;
                 }
@@ -3492,7 +3820,17 @@ Feedback: $feedback''';
             },
             child: Container(
               width: 64,
-              padding: const EdgeInsets.symmetric(vertical: 6),
+              margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              decoration: BoxDecoration(
+                color: active ? const Color(0x2917D9F3) : Colors.transparent,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: active
+                      ? const Color(0xAA00E5FF)
+                      : const Color(0x222DD4BF),
+                ),
+              ),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -4459,17 +4797,90 @@ Feedback: $feedback''';
         ),
       );
     }
-    return ListView(
+    if (target.trackType == 'sfx') {
+      return ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        children: [
+          Text(
+            target.label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => NativeMedia.previewAudio(
+                  id: target.id,
+                  isSfx: true,
+                  category: 'custom',
+                  filePath: target.mediaUri,
+                ),
+                icon: const Icon(Icons.play_arrow_rounded, size: 15),
+                label: const Text('Preview', style: TextStyle(fontSize: 11)),
+              ),
+              OutlinedButton.icon(
+                onPressed: _bindSelectedMedia,
+                icon: const Icon(Icons.swap_horiz_rounded, size: 15),
+                label: const Text('Sound / Replace', style: TextStyle(fontSize: 11)),
+              ),
+              OutlinedButton.icon(
+                onPressed: _duplicateSelectedClip,
+                icon: const Icon(Icons.copy_rounded, size: 15),
+                label: const Text('Duplicate', style: TextStyle(fontSize: 11)),
+              ),
+              OutlinedButton.icon(
+                onPressed: _deleteSelectedClip,
+                icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                label: const Text('Delete', style: TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _buildSettingSlider(
+            'Volume (${(target.volume * 100).round()}%)',
+            target.volume.clamp(0.0, 2.0).toDouble(),
+            0.0,
+            2.0,
+            (value) => target.volume = value,
+            resetValue: 0.9,
+          ),
+          _buildTimingControls(target),
+        ],
+      );
+    }
+
+    final groups = switch (target.trackType) {
+      'text' => const ['Style', 'Layout', 'Animate'],
+      'bgm' => const ['Audio', 'Keyframe'],
+      'aroll' || 'broll' || 'image' =>
+        const ['Edit', 'Transform', 'Color', 'Animate', 'Audio'],
+      _ => const ['Edit', 'Color'],
+    };
+    final group = groups.contains(_inspectorGroup) ? _inspectorGroup : groups.first;
+    return Column(
+      children: [
+        _buildInspectorGroupTabs(groups, group),
+        Expanded(
+          child: ListView(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       children: [
-        if (target.trackType == 'broll') _buildBrollLayoutPicker(target),
-        _buildTimingControls(target),
-        if (target.trackType == 'aroll' ||
-            target.trackType == 'broll' ||
-            target.trackType == 'image' ||
-            target.trackType == 'text')
+        if (group == 'Transform' && target.trackType == 'broll')
+          _buildBrollLayoutPicker(target),
+        if (group == 'Edit' ||
+            (group == 'Audio' && target.trackType == 'bgm') ||
+            (group == 'Keyframe' && target.trackType == 'bgm') ||
+            (group == 'Animate' && target.trackType == 'text'))
+          _buildTimingControls(target),
+        if ((group == 'Transform' &&
+                (target.trackType == 'aroll' ||
+                    target.trackType == 'broll' ||
+                    target.trackType == 'image')) ||
+            (group == 'Layout' && target.trackType == 'text'))
           _buildPositionControls(target),
-        if (target.trackType == 'text')
+        if (group == 'Style' && target.trackType == 'text') ...[
           TextFormField(
             key: ValueKey(target.id),
             initialValue: target.textContent,
@@ -4487,6 +4898,28 @@ Feedback: $feedback''';
               _saveProject();
             },
           ),
+          _buildSettingSlider(
+            'Font size',
+            target.fontSizeRatio.clamp(0.02, 0.15).toDouble(),
+            0.02,
+            0.15,
+            (value) => target.fontSizeRatio = value,
+            resetValue: 0.055,
+          ),
+          OutlinedButton.icon(
+            onPressed: () => setState(() {
+              if (_isDesktop) {
+                _desktopLeftTab = 4;
+              } else {
+                _mobileSheet = 'text';
+              }
+              _textTab = 1;
+            }),
+            icon: const Icon(Icons.palette_outlined, size: 15),
+            label: const Text('Style presets & fonts', style: TextStyle(fontSize: 11)),
+          ),
+        ],
+        if (group == 'Edit') ...[
         Wrap(
           spacing: 6,
           runSpacing: 4,
@@ -4496,18 +4929,6 @@ Feedback: $feedback''';
               label: const Text('Regenerate with AI', style: TextStyle(fontSize: 11)),
               onPressed: _regenerateSelectedItem,
             ),
-            if (target.trackType == 'broll')
-              ActionChip(
-                avatar: const Icon(Icons.video_library, size: 15),
-                label: const Text('Replace / Bind B-Roll', style: TextStyle(fontSize: 11)),
-                onPressed: _bindSelectedMedia,
-              ),
-            if (target.trackType == 'bgm')
-              ActionChip(
-                avatar: const Icon(Icons.library_music, size: 15),
-                label: const Text('Assign / Replace Music', style: TextStyle(fontSize: 11)),
-                onPressed: _bindSelectedMedia,
-              ),
             if (target.trackType == 'aroll' || target.trackType == 'broll')
               ActionChip(
                 avatar: const Icon(Icons.swap_horiz_rounded, size: 15),
@@ -4517,21 +4938,27 @@ Feedback: $feedback''';
                 ),
                 onPressed: _convertSelectedTrack,
               ),
-            if (target.trackType == 'aroll' || target.trackType == 'broll')
-              ActionChip(
-                avatar: const Icon(Icons.audio_file_rounded, size: 15),
-                label: const Text('Extract Audio', style: TextStyle(fontSize: 11)),
-                onPressed: _extractSelectedAudio,
-              ),
-            if (target.paramsSchema.isNotEmpty)
-              ActionChip(
-                avatar: const Icon(Icons.tune, size: 15),
-                label: const Text('Edit parameters', style: TextStyle(fontSize: 11)),
-                onPressed: () => _showParameterInspector(target),
-              ),
           ],
         ),
-        if (target.trackType == 'bgm') ...[
+        if (target.trackType == 'aroll' || target.trackType == 'broll')
+          Wrap(
+            spacing: 6,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _bindSelectedMedia,
+                icon: const Icon(Icons.swap_horiz_rounded, size: 15),
+                label: const Text('Replace', style: TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
+        if (target.paramsSchema.isNotEmpty)
+          OutlinedButton.icon(
+            onPressed: () => _showParameterInspector(target),
+            icon: const Icon(Icons.tune, size: 15),
+            label: const Text('Clip parameters', style: TextStyle(fontSize: 11)),
+          ),
+        ],
+        if (target.trackType == 'bgm' && group == 'Audio') ...[
           _buildSettingSlider(
             'Fade In',
             target.fadeIn.clamp(0.0, 30.0).toDouble(),
@@ -4563,7 +4990,7 @@ Feedback: $feedback''';
           SwitchListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
-            title: const Text('Auto-duck under dialogue', style: TextStyle(fontSize: 11)),
+            title: const Text('Auto-duck', style: TextStyle(fontSize: 11)),
             value: target.duckingEnabled,
             onChanged: (value) {
               setState(() => target.duckingEnabled = value);
@@ -4581,7 +5008,17 @@ Feedback: $feedback''';
             },
           ),
         ],
-        if (target.trackType == 'aroll' || target.trackType == 'broll')
+        if (target.trackType == 'bgm' &&
+            (group == 'Audio' || group == 'Keyframe'))
+          _buildSettingSlider(
+            'Offset / Cut',
+            target.inPoint.clamp(0.0, math.max(0.0, target.end - target.start)).toDouble(),
+            0.0,
+            math.max(0.1, target.end - target.start).toDouble(),
+            (value) => target.inPoint = value,
+          ),
+        if ((target.trackType == 'aroll' || target.trackType == 'broll') &&
+            group == 'Audio')
           SwitchListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
@@ -4593,10 +5030,9 @@ Feedback: $feedback''';
               _saveProject();
             },
           ),
-        if (target.trackType == 'bgm' ||
-            target.trackType == 'sfx' ||
-            target.trackType == 'aroll' ||
-            target.trackType == 'broll') ...[
+        if ((target.trackType == 'bgm' && group == 'Keyframe') ||
+            ((target.trackType == 'aroll' || target.trackType == 'broll') &&
+                group == 'Animate')) ...[
           const Padding(
             padding: EdgeInsets.only(top: 6),
             child: Text(
@@ -4626,34 +5062,11 @@ Feedback: $feedback''';
             ],
           ),
         ],
-        if (target.trackType == 'text') ...[
-          _buildSettingSlider(
-            'Text X',
-            target.textX.clamp(0.0, 1.0).toDouble(),
-            0.0,
-            1.0,
-            (value) => target.textX = value,
-          ),
-          _buildSettingSlider(
-            'Text Y',
-            target.textY.clamp(0.0, 1.0).toDouble(),
-            0.0,
-            1.0,
-            (value) => target.textY = value,
-          ),
-          _buildSettingSlider(
-            'Text Size',
-            target.fontSizeRatio.clamp(0.02, 0.15).toDouble(),
-            0.02,
-            0.15,
-            (value) => target.fontSizeRatio = value,
-            resetValue: 0.055,
-          ),
-        ],
-        if (target.trackType == 'aroll' ||
-            target.trackType == 'broll' ||
-            target.trackType == 'image' ||
-            target.trackType == 'adj') ...[
+        if (group == 'Color' &&
+            (target.trackType == 'aroll' ||
+                target.trackType == 'broll' ||
+                target.trackType == 'image' ||
+                target.trackType == 'adj')) ...[
           const Padding(
             padding: EdgeInsets.only(top: 8, bottom: 2),
             child: Text(
@@ -4717,8 +5130,40 @@ Feedback: $feedback''';
             1.0,
             (value) => target.glowStrength = value,
           ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Before / After', style: TextStyle(fontSize: 11)),
+            value: _showBeforeAfter,
+            onChanged: (value) => setState(() => _showBeforeAfter = value),
+          ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Apply to All', style: TextStyle(fontSize: 11)),
+            value: _applyToAdjLayer,
+            onChanged: (value) => setState(() => _applyToAdjLayer = value),
+          ),
+          if (target.paramsSchema.isNotEmpty)
+            OutlinedButton.icon(
+              onPressed: () => _showParameterInspector(target),
+              icon: const Icon(Icons.color_lens_outlined, size: 15),
+              label: const Text('Advanced color controls', style: TextStyle(fontSize: 11)),
+            ),
+          OutlinedButton.icon(
+            onPressed: () => setState(() {
+              if (_isDesktop) {
+                _desktopLeftTab = 5;
+              } else {
+                _mobileSheet = 'luts';
+              }
+            }),
+            icon: const Icon(Icons.filter_vintage_rounded, size: 15),
+            label: const Text('LUT library', style: TextStyle(fontSize: 11)),
+          ),
         ],
-        if (target.trackType == 'image' || target.trackType == 'broll') ...[
+        if ((target.trackType == 'image' || target.trackType == 'broll') &&
+            group == 'Animate') ...[
           if (target.kenBurns == null)
             Align(
               alignment: Alignment.centerLeft,
@@ -4750,7 +5195,8 @@ Feedback: $feedback''';
             ),
           ],
         ],
-        Wrap(
+        if (group == 'Edit')
+          Wrap(
           spacing: 6,
           runSpacing: 6,
           children: [
@@ -4781,7 +5227,11 @@ Feedback: $feedback''';
             ActionChip(avatar: const Icon(Icons.delete_outline, size: 15, color: Color(0xFFFF4D6D)), label: const Text('Delete', style: TextStyle(fontSize: 11, color: Color(0xFFFF4D6D))), onPressed: _deleteSelectedClip),
           ],
         ),
-        _buildSettingSlider(
+        if (group == 'Audio' &&
+            (target.trackType == 'bgm' ||
+                target.trackType == 'aroll' ||
+                target.trackType == 'broll'))
+          _buildSettingSlider(
           'Volume (${(target.volume * 100).round()}%)',
           target.volume.clamp(0.0, 2.0).toDouble(),
           0.0,
@@ -4793,9 +5243,29 @@ Feedback: $feedback''';
             _ => 1.0,
           },
         ),
-        if (target.trackType == 'aroll' ||
-            target.trackType == 'broll' ||
-            target.trackType == 'image')
+        if (group == 'Audio' &&
+            (target.trackType == 'aroll' || target.trackType == 'broll'))
+          _buildSettingSlider(
+            'Fade In',
+            target.fadeIn.clamp(0.0, 30.0).toDouble(),
+            0.0,
+            30.0,
+            (value) => target.fadeIn = value,
+          ),
+        if (group == 'Audio' &&
+            (target.trackType == 'aroll' || target.trackType == 'broll'))
+          _buildSettingSlider(
+            'Fade Out',
+            target.fadeOut.clamp(0.0, 30.0).toDouble(),
+            0.0,
+            30.0,
+            (value) => target.fadeOut = value,
+          ),
+        if ((target.trackType == 'aroll' ||
+                target.trackType == 'broll' ||
+                target.trackType == 'image' ||
+                target.trackType == 'text') &&
+            (group == 'Transform' || group == 'Layout'))
           _buildSettingSlider(
             'Scale',
             target.scale.clamp(0.2, 3.0).toDouble(),
@@ -4804,7 +5274,93 @@ Feedback: $feedback''';
             (value) => target.scale = value,
             resetValue: 1.0,
           ),
+        if ((target.trackType == 'aroll' ||
+                target.trackType == 'broll' ||
+                target.trackType == 'image' ||
+                target.trackType == 'text') &&
+            (group == 'Transform' || group == 'Layout'))
+          _buildSettingSlider(
+            'Rotation',
+            target.rotation.clamp(-math.pi, math.pi).toDouble(),
+            -math.pi,
+            math.pi,
+            (value) => target.rotation = value,
+          ),
+        if ((target.trackType == 'aroll' ||
+                target.trackType == 'broll' ||
+                target.trackType == 'image' ||
+                target.trackType == 'text') &&
+            (group == 'Transform' || group == 'Layout'))
+          _buildSettingSlider(
+            'Opacity',
+            target.opacity.clamp(0.0, 1.0).toDouble(),
+            0.0,
+            1.0,
+            (value) => target.opacity = value,
+            resetValue: 1.0,
+          ),
+        if ((group == 'Animate' && target.trackType == 'text') ||
+            (group == 'Animate' &&
+                (target.trackType == 'aroll' || target.trackType == 'broll')))
+          SizedBox(
+            height: 190,
+            child: _buildAnimationsPanel(),
+          ),
+        if (group == 'Animate' &&
+            (target.trackType == 'aroll' || target.trackType == 'broll'))
+          SizedBox(
+            height: 150,
+            child: _buildTransitionsPanel(),
+          ),
       ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildInspectorGroupTabs(List<String> groups, String selected) {
+    return Container(
+      height: 36,
+      decoration: const BoxDecoration(
+        border: Border(bottom: BorderSide(color: Color(0x332DD4BF))),
+      ),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        children: groups.map((group) {
+          final active = selected == group;
+          return Padding(
+            padding: const EdgeInsets.only(right: 5),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(7),
+              onTap: () => setState(() => _inspectorGroup = group),
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 54),
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: active ? const Color(0x2917D9F3) : const Color(0xFF0B0E16),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: active
+                        ? const Color(0xAA00E5FF)
+                        : const Color(0x332DD4BF),
+                  ),
+                ),
+                child: Text(
+                  group,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: active ? const Color(0xFF7DF3FF) : Colors.white70,
+                  ),
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
     );
   }
 
@@ -5589,12 +6145,8 @@ Feedback: $feedback''';
                           if (_playing) _pausePlayback();
                           _pushUndo();
                           _dragOriginalStart = clip.start;
-                          setState(() {
-                            _selectedClipId = clip.id;
-                            _playhead = _clampPlayhead(clip.start);
-                            _draggingClipId = clip.id;
-                          });
-                          _scrollTimelineTo(_playhead);
+                          _selectClip(clip);
+                          setState(() => _draggingClipId = clip.id);
                         },
                   onLongPressMoveUpdate: locked
                       ? null
@@ -5838,6 +6390,81 @@ class _WaveformPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
       !identical(samples, oldDelegate.samples) || color != oldDelegate.color;
+}
+
+class _PreviewGuidePainter extends CustomPainter {
+  final bool showSafeZones;
+  final bool portrait;
+
+  const _PreviewGuidePainter({
+    required this.showSafeZones,
+    required this.portrait,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final framePaint = Paint()
+      ..color = const Color(0x477DF3FF)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    canvas.drawRect(
+      Rect.fromLTWH(
+        0.5,
+        0.5,
+        math.max(0.0, size.width - 1),
+        math.max(0.0, size.height - 1),
+      ),
+      framePaint,
+    );
+    if (!showSafeZones) return;
+
+    final guidePaint = Paint()
+      ..color = const Color(0x3DFFFFFF)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.7;
+    for (var index = 1; index < 3; index++) {
+      final x = size.width * index / 3;
+      final y = size.height * index / 3;
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), guidePaint);
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), guidePaint);
+    }
+
+    final safeRect = portrait
+        ? Rect.fromLTWH(
+            size.width * 0.08,
+            size.height * 0.12,
+            size.width * 0.72,
+            size.height * 0.68,
+          )
+        : Rect.fromLTWH(
+            size.width * 0.1,
+            size.height * 0.1,
+            size.width * 0.8,
+            size.height * 0.8,
+          );
+    final safePaint = Paint()
+      ..color = const Color(0x667DF3FF)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.9;
+    canvas.drawRect(safeRect, safePaint);
+    if (portrait) {
+      canvas.drawLine(
+        Offset(size.width * 0.8, size.height * 0.12),
+        Offset(size.width * 0.8, size.height * 0.8),
+        safePaint,
+      );
+      canvas.drawLine(
+        Offset(size.width * 0.08, size.height * 0.8),
+        Offset(size.width * 0.8, size.height * 0.8),
+        safePaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PreviewGuidePainter oldDelegate) =>
+      showSafeZones != oldDelegate.showSafeZones || portrait != oldDelegate.portrait;
 }
 
 class _MaterialsSectionTitle extends StatelessWidget {

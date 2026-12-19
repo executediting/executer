@@ -69,8 +69,39 @@ class MainActivity : FlutterActivity() {
                     "getMediaDurationSec" -> {
                         val path = call.argument<String>("path") ?: ""
                         thread(name = "executer-media-duration") {
-                            val durationSec = getMediaDurationSec(path)
-                            runOnUiThread { result.success(durationSec) }
+                            try {
+                                val durationSec = getMediaDurationSec(path)
+                                runOnUiThread { result.success(durationSec) }
+                            } catch (error: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "MEDIA_DURATION_FAILED",
+                                        error.message ?: "Could not read the media duration.",
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    "copyMediaToCache" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.error("INVALID_MEDIA_PATH", "A media URI is required.", null)
+                        } else {
+                            thread(name = "executer-media-copy") {
+                                try {
+                                    val copiedPath = copyMediaToCache(path)
+                                    runOnUiThread { result.success(copiedPath) }
+                                } catch (error: Exception) {
+                                    runOnUiThread {
+                                        result.error(
+                                            "MEDIA_COPY_FAILED",
+                                            error.message ?: "Could not copy selected media.",
+                                            null,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                     "downloadAndInstallApk" -> {
@@ -85,9 +116,19 @@ class MainActivity : FlutterActivity() {
                         val videoPath = call.argument<String>("videoPath") ?: ""
                         val outDir = call.argument<String>("outDir") ?: cacheDir.absolutePath
                         val count = (call.argument<Int>("count") ?: 8).coerceIn(2, 24)
-                        thread {
-                            val paths = extractFrames(videoPath, outDir, count)
-                            runOnUiThread { result.success(paths) }
+                        thread(name = "executer-thumbnail-extract") {
+                            try {
+                                val paths = extractFrames(videoPath, outDir, count)
+                                runOnUiThread { result.success(paths) }
+                            } catch (error: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "THUMBNAIL_EXTRACTION_FAILED",
+                                        error.message ?: "Could not extract video thumbnails.",
+                                        null,
+                                    )
+                                }
+                            }
                         }
                     }
                     "extractAudioWaveform" -> {
@@ -156,23 +197,76 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    private fun copyMediaToCache(path: String): String {
+        val sourceUri = Uri.parse(path)
+        val displayName = if (sourceUri.scheme == "content") {
+            contentResolver.query(sourceUri, null, null, null, null)?.use { cursor ->
+                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
+            }
+        } else {
+            sourceUri.lastPathSegment
+        }
+        val extension = displayName
+            ?.substringAfterLast('.', "")
+            ?.takeIf { it.isNotBlank() }
+            ?: contentResolver.getType(sourceUri)?.let {
+                android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(it)
+            }
+            ?: "media"
+        val safeName = (displayName ?: "media.$extension")
+            .map { character ->
+                if (character.isLetterOrDigit() || character == '.' || character == '_' || character == '-') {
+                    character
+                } else {
+                    '_'
+                }
+            }
+            .joinToString("")
+        val directory = File(cacheDir, "media_imports")
+        if (!directory.exists() && !directory.mkdirs()) {
+            throw IllegalStateException("Could not create the media cache directory.")
+        }
+        val destination = File(
+            directory,
+            "${System.currentTimeMillis()}_${safeName.ifBlank { "media.$extension" }}",
+        )
+        val input = if (sourceUri.scheme == "content") {
+            contentResolver.openInputStream(sourceUri)
+        } else {
+            val sourceFile = if (sourceUri.scheme == "file") {
+                File(sourceUri.path ?: throw IllegalArgumentException("Invalid media file URI."))
+            } else {
+                File(path)
+            }
+            if (!sourceFile.isFile) {
+                throw IllegalArgumentException("The selected media file is unavailable.")
+            }
+            sourceFile.inputStream()
+        } ?: throw IllegalArgumentException("Android could not open the selected media.")
+        input.use { source ->
+            FileOutputStream(destination).use { output -> source.copyTo(output) }
+        }
+        if (!destination.isFile || destination.length() == 0L) {
+            destination.delete()
+            throw IllegalStateException("The selected media copy is empty.")
+        }
+        return destination.absolutePath
+    }
+
     private fun getMediaDurationSec(path: String): Double {
-        if (path.isBlank()) return 0.0
+        require(path.isNotBlank()) { "A media file path is required." }
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(path)
             val durMs = retriever
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
-                ?: return 0.0
+                ?: throw IllegalStateException("Android could not detect the media duration.")
+            require(durMs > 0L) { "Android could not detect a valid media duration." }
             durMs.coerceAtLeast(0L) / 1000.0
-        } catch (_: Exception) {
-            0.0
         } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
+            retriever.release()
         }
     }
 
@@ -469,7 +563,9 @@ class MainActivity : FlutterActivity() {
     private fun extractFrames(videoPath: String, outDir: String, count: Int): List<String> {
         val out = mutableListOf<String>()
         val dir = File(outDir)
-        if (!dir.exists()) dir.mkdirs()
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw IllegalStateException("Could not create the thumbnail cache directory.")
+        }
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(videoPath)
@@ -494,9 +590,11 @@ class MainActivity : FlutterActivity() {
                     out.add(f.absolutePath)
                 }
             }
-        } catch (_: Exception) {
+            if (out.isEmpty()) {
+                throw IllegalStateException("Android could not extract a frame from the selected video.")
+            }
         } finally {
-            try { retriever.release() } catch (_: Exception) {}
+            retriever.release()
         }
         return out
     }

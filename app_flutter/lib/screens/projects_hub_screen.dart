@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:video_player/video_player.dart';
 import '../models/project_model.dart';
 import '../services/engine_ffi.dart';
 import '../services/media_loader.dart';
@@ -433,7 +434,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
     );
 
     final picked = await FilePicker.platform.pickFiles(
-      type: FileType.any,
+      type: FileType.media,
       allowMultiple: true,
     );
     if (picked != null && picked.files.isNotEmpty) {
@@ -442,17 +443,33 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
       for (final file in picked.files) {
         final path = file.path;
         if (path == null ||
-            (!MediaLoader.isImagePath(path) && !MediaLoader.isVideoPath(path))) {
+            (!MediaLoader.isImagePath(file.name) &&
+                !MediaLoader.isVideoPath(file.name) &&
+                !MediaLoader.isImagePath(path) &&
+                !MediaLoader.isVideoPath(path))) {
           continue;
         }
         try {
-          final isImage = MediaLoader.isImagePath(path);
+          final localPath = await MediaLoader.preparePickedMedia(path);
+          final isImage = MediaLoader.isImagePath(localPath);
           final media = await MediaLoader.load(
-            path,
+            localPath,
             projectId: proj.id,
             isImage: isImage,
             onLog: (message) => debugPrint('FFmpeg: $message'),
           );
+          if (!isImage && Platform.isAndroid) {
+            final controller = VideoPlayerController.file(File(localPath));
+            try {
+              await controller.initialize();
+              if (!controller.value.isInitialized ||
+                  controller.value.duration <= Duration.zero) {
+                throw StateError('The selected video could not be initialized.');
+              }
+            } finally {
+              await controller.dispose();
+            }
+          }
           var index = 1;
           final prefix = isImage ? 'img' : 'clip';
           while (proj.clips.any(
@@ -464,7 +481,7 @@ class _ProjectsHubScreenState extends State<ProjectsHubScreen> {
           proj.clips.add(TimelineClip(
             id: '${prefix}_${index.toString().padLeft(2, '0')}',
             trackType: isImage ? 'image' : 'aroll',
-            mediaUri: path,
+            mediaUri: localPath,
             label: file.name,
             start: cursor,
             end: cursor + duration,

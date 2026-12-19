@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
 import 'ffmpeg_service.dart';
+import 'native_media.dart';
 
 class LoadedMedia {
   final double durationSec;
@@ -31,6 +32,13 @@ class MediaLoader {
 
   static bool isAudioPath(String path) =>
       _audioExtensions.contains(_extension(path).toLowerCase());
+
+  static Future<String> preparePickedMedia(String path) async {
+    if (path.isEmpty) {
+      throw ArgumentError.value(path, 'path', 'A selected media path is required.');
+    }
+    return NativeMedia.copyMediaToCache(path);
+  }
 
   static Future<LoadedMedia> load(
     String path, {
